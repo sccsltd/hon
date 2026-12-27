@@ -23,7 +23,7 @@ def package(tag=None):
         if path.is_file() and path.suffix in {".py", ".json", ".yaml", ".png"}
     }
     files["LICENSE"] = ROOT / "LICENSE"
-    required = {"__init__.py", "manifest.json", "realtime.py", "primary.py", "translations/en.json",
+    required = {"__init__.py", "manifest.json", "realtime.py", "primary.py", "recording.py", "translations/en.json",
                 "services.yaml", "brand/icon.png"}
     if missing := required - files.keys():
         raise ValueError(f"Missing package files: {sorted(missing)}")

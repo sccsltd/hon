@@ -15,6 +15,7 @@ from urllib.parse import quote
 from homeassistant.core import callback
 
 from .primary import PrimaryUpdates
+from .recording import MessageCapture
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ def parse_parameters(payload):
             for item in json.loads(payload).get("parameters", [])
             if item.get("parNewVal") is not None
         }
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return {}
 
 
@@ -52,6 +53,8 @@ class HonRealtime:
         self._status = "disconnected"
         self._subscribed = set()
         self._last_message = {}
+        self._message_count = {}
+        self.captures = {}
         self._connections = 0
         self._connected_at = None
         self._last_request = {}
@@ -60,6 +63,13 @@ class HonRealtime:
         self._shutdown = asyncio.Event()
         self._finish = None
         self._primary = set()
+
+    def capture_for(self, mac):
+        if self._closed or mac not in self.topics().values():
+            return None
+        if mac not in self.captures:
+            self.captures[mac] = MessageCapture(self._hass)
+        return self.captures[mac]
 
     def status(self, mac):
         if mac not in self.topics().values():
@@ -72,16 +82,22 @@ class HonRealtime:
         if not expected:
             return {}
         last = self._last_message.get(mac)
+        age = max(0, int((datetime.now(timezone.utc) - last).total_seconds())) if last else None
         return {
             "subscribed_topics": len(expected & self._subscribed),
             "expected_topics": len(expected),
             "last_message": last.isoformat() if last else None,
+            "last_message_age_seconds": age,
+            "message_count": self._message_count.get(mac, 0),
             "reconnects": max(0, self._connections - 1),
         }
 
     @callback
     def close(self):
         self._closed = True
+        for capture in self.captures.values():
+            capture.clear()
+        self.captures.clear()
         for primary in self._primary:
             primary.close()
         self._primary.clear()
@@ -265,6 +281,9 @@ class HonRealtime:
         if self._closed or device is None:
             return
         now = self._last_message[mac] = datetime.now(timezone.utc)
+        self._message_count[mac] = self._message_count.get(mac, 0) + 1
+        if capture := self.captures.get(mac):
+            capture.append(now, PRESENCE_TOPIC in topic, payload)
         primary = device.coordinator.primary
         if PRESENCE_TOPIC not in topic:
             values = parse_parameters(payload)

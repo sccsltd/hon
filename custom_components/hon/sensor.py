@@ -254,6 +254,10 @@ class HonDiagnosticSensor(CoordinatorEntity, SensorEntity):
     """Keep health information readable during a failed refresh."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _unrecorded_attributes = frozenset({
+        "message_count", "last_message_age_seconds", "last_message",
+        "cloud_reads", "estimated_polls_saved",
+    })
     _attr_has_entity_name = True
 
     def __init__(self, coordinator, hon, key, name):
@@ -283,6 +287,8 @@ class HonDiagnosticSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
+        if self._key == "update_source":
+            return self.coordinator.update_details
         if self._key == "mqtt" and self._hon.realtime is not None:
             return self._hon.realtime.diagnostics(self.coordinator.device.mac_address)
         return None
@@ -342,6 +348,8 @@ class HonLaundrySummary(CoordinatorEntity, SensorEntity):
             "mqtt": listener_state(self._hon, device),
             "programme": record.get("label") or record.get("program"),
             "started": record.get("started"), "remaining_minutes": remaining,
+            "start_estimated": record.get("start_estimated", False),
+            "final_processing": self.native_value == "Running" and self.coordinator.final_processing,
             "progress": progress, "progress_source": progress_source,
             "update_source": self.coordinator.update_source,
             "door_open": device.get_bool("doorStatus"),
@@ -714,7 +722,8 @@ class HonBaseEnd(HonBaseSensorEntity):
 
     def coordinator_update(self):
 
-        if self._device.appliance_type in LAUNDRY and str(self._device.get("machMode")) == "3":
+        if self._device.appliance_type in LAUNDRY and (
+                str(self._device.get("machMode")) == "3" or self.coordinator.final_processing):
             self._attr_native_value = None
             return
 

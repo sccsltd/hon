@@ -1,6 +1,26 @@
-# hOn 0.8.8-beta.5
+# hOn 0.8.8-beta.6
 
 This fork builds on 0.8.7. Existing entity IDs and numeric mode values are retained.
+
+## New in beta.6
+
+### Laundry timing
+
+If a washer or dryer briefly disconnects between Ready or Scheduled and Running, hOn uses the first confirmed Running reading as an estimated start. This requires a verified Ready or Scheduled reading within the previous three minutes in the same Home Assistant session. The Laundry summary and completed cycle record show `start_estimated`. The estimate can understate the cycle duration by up to three minutes. Recovery sends no extra start event. A longer gap or a restart leaves an unobserved start unknown.
+
+When a washer stays at one minute or a dryer stays at ten minutes for at least two minutes, a cloud reading must confirm the hold. The Laundry summary then shows `final_processing: true`. The mode stays Running, the displayed minutes stay as reported and End time becomes unknown until the countdown resumes. Only a verified finish completes a cycle. Combination machines have no assumed hold point.
+
+### Checking MQTT and polling
+
+- **MQTT status** adds the number of non-retained messages received for the appliance and the age of the most recent one in seconds. These include presence messages. The age is a snapshot at the last sensor update or diagnostics download.
+- **Update source** shows why polling is in use, for example `stream_silent`, `broker_disconnected` or `cloud_read_failed`. The reason clears when the appliance returns to MQTT.
+- `cloud_reads` counts appliance state refresh attempts, including failed and manual checks. `estimated_polls_saved` compares those checks after setup with the normal adaptive schedule for the observed modes. Extra checks can reduce the estimate. Neither counter measures individual HTTP retries, authentication or statistics requests. Counters reset when the integration reloads.
+
+### Recording a sample
+
+With real-time updates enabled, open the appliance in Home Assistant and turn on **Record MQTT diagnostics**. Turn it off to stop, or let it stop after four hours. Download diagnostics from the hOn integration entry to see `mqtt_capture` for each recorded appliance. Starting again replaces the previous sample. **Clear MQTT recording** stops recording and erases the sample from memory. Reloading the integration or restarting Home Assistant also clears it.
+
+Recording is off by default. Each appliance keeps its latest 1,000 messages in memory. The download includes receipt times, message types, selected numeric changes and counts of omitted or overwritten data. Presence payloads, topics, arbitrary text, identifiers and raw packets are excluded. The sample can still reveal appliance usage times. Review the download before sharing it. The recorder sends no commands and requires no automation changes.
 
 ## New in beta.5
 

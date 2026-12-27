@@ -38,7 +38,7 @@ def _reading(payload, device, now):
                 return None
             fields[name] = (item.get("parOldVal"), item["parNewVal"])
         return stamp, fields
-    except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+    except (TypeError, ValueError, AttributeError, KeyError, OverflowError, RecursionError):
         return None
 
 
@@ -57,6 +57,11 @@ class PrimaryUpdates:
         self._idle = False
         self._closed = False
         self._ever_connected = False
+        self._reason = "waiting_for_connection"
+
+    @property
+    def reason(self):
+        return None if self.source == "mqtt" else self._reason
 
     @property
     def source(self):
@@ -73,8 +78,9 @@ class PrimaryUpdates:
             self._timer = None
 
     @callback
-    def invalidate(self, *, follow_up=False):
+    def invalidate(self, *, follow_up=False, reason="verifying_change"):
         """Reads already in flight cannot validate a subsequent change."""
+        self._reason = reason
         self.revision += 1
         self.synced = self._idle = False
         self._delta = None
@@ -87,7 +93,9 @@ class PrimaryUpdates:
             return
         self.connected = connected
         self._ever_connected |= connected
-        self.invalidate()
+        self.invalidate(reason="synchronizing" if connected else "broker_disconnected")
+        if not connected:
+            self.coordinator.reset_hold()
         self.coordinator.async_update_listeners()
         self._request()
 
@@ -99,11 +107,12 @@ class PrimaryUpdates:
     def close(self):
         self._closed = True
         self.connected = False
-        self.invalidate()
+        self.invalidate(reason="closed")
+        self.coordinator.reset_hold()
 
     @callback
     def _silent(self):
-        self.invalidate()
+        self.invalidate(reason="stream_silent")
         self.coordinator.async_update_listeners()
         self._request()
 
@@ -115,10 +124,20 @@ class PrimaryUpdates:
         tracker = self.coordinator.cycle_tracker
         if not self.connected or revision != self.revision:
             return fallback
-        if (mode not in {"1", "2", "7"} or dev.get("attributes.lastConnEvent.category") == "DISCONNECTED"
-                or (tracker and (tracker.confirming(dev) or tracker.record(dev).get("reminder")))):
-            self.invalidate()
+        reason = None
+        if mode == "0" or dev.get("attributes.lastConnEvent.category") == "DISCONNECTED":
+            reason = "appliance_offline"
+        elif mode not in {"1", "2", "7"}:
+            reason = "mode_requires_polling"
+        elif tracker and tracker.confirming(dev):
+            reason = "confirming_start"
+        elif tracker and tracker.record(dev).get("reminder"):
+            reason = "reminder_pending"
+        if reason:
+            self.invalidate(reason=reason)
             return fallback
+        if self._reason != "stream_silent":
+            self._reason = "waiting_for_telemetry"
         # A slow full read can return the old minute after a newer MQTT tick.
         # Only reconcile an exact match on the same running programme.
         if self._delta:
@@ -183,5 +202,6 @@ class PrimaryUpdates:
         timeout = WASHER_TIMEOUT if dev.appliance_type == "WM" else DRYER_TIMEOUT
         self._timer = coord.hass.loop.call_later(timeout, self._silent)
         if first or changed:
+            coord.observe_countdown(verified=False)
             coord.async_update_listeners()
         return False

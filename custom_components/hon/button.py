@@ -1,5 +1,6 @@
 import logging
 from .const import DOMAIN
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 
 from homeassistant.helpers import entity_registry as er
@@ -18,6 +19,10 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
     for appliance in hon.appliances:
 
         coordinator = await hon.async_get_coordinator(appliance)
+        if realtime := getattr(hon, "realtime", None):
+            if capture := realtime.capture_for(coordinator.device.mac_address):
+                appliances.append(HonClearCaptureButton(coordinator.device, capture))
+
         def add_controls(coord=coordinator, item=appliance):
             async_add_entities(_controls(hass, coord, entry, item))
 
@@ -121,3 +126,20 @@ class HonBaseSettingsButtonEntity(CoordinatorEntity, ButtonEntity):
 """
         create(self._coordinator.hass, text, "Get all settings")
 
+
+
+class HonClearCaptureButton(ButtonEntity):
+    """Remove the local diagnostic sample without contacting the appliance."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Clear MQTT recording"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:delete-outline"
+
+    def __init__(self, device, capture):
+        self._capture = capture
+        self._attr_unique_id = f"{device.mac_address}_hon_clear_mqtt"
+        self._attr_device_info = device.device_info
+
+    async def async_press(self):
+        self._capture.clear()

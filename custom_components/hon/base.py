@@ -29,6 +29,8 @@ _LOGGER = logging.getLogger(__name__)
 # command feel very slow. 1.5 s still coalesces bursts of requests while
 # giving near-immediate feedback.
 REQUEST_REFRESH_COOLDOWN = 1.5
+FINAL_MINUTES = {"WM": 1, "TD": 10}
+HOLD_SECONDS = 120
 
 class HonBaseCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, hon, appliance, *, config_entry=None):
@@ -59,6 +61,11 @@ class HonBaseCoordinator(DataUpdateCoordinator):
         self.response_ms = None
         self.failed_polls = 0
         self._appliance = appliance
+        self._hold_key = self._hold_since = self._hold_timer = None
+        self.final_processing = False
+        self._cloud_reads = 0
+        self._nominal_reads = 0.0
+        self._last_read_at = self._baseline_seconds = None
 
         try:
             self._mac           = appliance["macAddress"]
@@ -76,7 +83,67 @@ class HonBaseCoordinator(DataUpdateCoordinator):
     def update_source(self):
         return self.primary.source if self.primary else "polling"
 
+    def _elapsed_polls(self, now):
+        if self._last_read_at is None or not self._baseline_seconds:
+            return 0
+        # Do not credit event-loop stalls or overdue fallback polls to MQTT.
+        elapsed = min(max(0, now - self._last_read_at), self.update_interval.total_seconds())
+        return elapsed / self._baseline_seconds
+
+    @property
+    def update_details(self):
+        nominal = self._nominal_reads + self._elapsed_polls(self.hass.loop.time())
+        saved = max(0, int(nominal) - max(0, self._cloud_reads - 1))
+        return {
+            "cloud_reads": self._cloud_reads,
+            "estimated_polls_saved": saved if self.primary else 0,
+            "fallback_reason": self.primary.reason if self.primary else "primary_disabled",
+        }
+
+    @callback
+    def reset_hold(self):
+        if self._hold_timer is not None:
+            self._hold_timer.cancel()
+        self._hold_key = self._hold_since = self._hold_timer = None
+        self.final_processing = False
+
+    @callback
+    def _verify_hold(self):
+        self._hold_timer = None
+        self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def observe_countdown(self, *, verified):
+        """Only a fresh cloud reading can confirm prolonged final processing."""
+        dev = self.device
+        target = FINAL_MINUTES.get(dev.appliance_type)
+        if (target is None or str(dev.get("machMode")) != "2"
+                or dev.getInt("remainingTimeMM") != target
+                or dev.get("attributes.lastConnEvent.category") == "DISCONNECTED"):
+            self.reset_hold()
+            return
+        record = self.cycle_tracker.record(dev) if self.cycle_tracker else {}
+        key = (record.get("cycle_id"), dev.get("prCode"))
+        now = self.hass.loop.time()
+        if key != self._hold_key:
+            self.reset_hold()
+            self._hold_key, self._hold_since = key, now
+        left = HOLD_SECONDS - (now - self._hold_since)
+        if verified and left <= 0:
+            self.final_processing = True
+            if self._hold_timer is not None:
+                self._hold_timer.cancel()
+                self._hold_timer = None
+        elif (left > 0 and self._hold_timer is None and self.primary
+              and self.primary.source == "mqtt"):
+            # Healthy MQTT can otherwise postpone verification for ten minutes.
+            self._hold_timer = self.hass.loop.call_later(left, self._verify_hold)
+
     async def _async_update_data(self):
+        now = self.hass.loop.time()
+        self._nominal_reads += self._elapsed_polls(now)
+        self._last_read_at = now
+        self._cloud_reads += 1
         revision = self.primary.revision if self.primary else None
         requested_at = datetime.now(timezone.utc)
         started = time.monotonic()
@@ -86,10 +153,12 @@ class HonBaseCoordinator(DataUpdateCoordinator):
             await self._device.load_context()
         except (UpdateFailed, HomeAssistantError, aiohttp.ClientError, TimeoutError, ValueError) as err:
             if self.primary:
-                self.primary.invalidate()
+                self.primary.invalidate(reason="cloud_read_failed")
+            self.reset_hold()
             self.failed_polls += 1
             if self.adaptive:
                 delay = (60, 60, 120, 240, 300)[min(self.failed_polls - 1, 4)]
+                self._baseline_seconds = delay
                 self.update_interval = timedelta(seconds=delay)
             # Bridge one short cloud interruption without inventing a mode change.
             # False tells the entity listeners to skip this snapshot.
@@ -121,9 +190,12 @@ class HonBaseCoordinator(DataUpdateCoordinator):
                 interval = 120
             if self._device.get("attributes.lastConnEvent.category") == "DISCONNECTED":
                 interval = 60
+            self._baseline_seconds = interval
             if self.primary:
                 interval = self.primary.verified_interval(revision, requested_at, interval)
             self.update_interval = timedelta(seconds=interval)
+        if self._type_name in LAUNDRY:
+            self.observe_countdown(verified=True)
         await self._device.load_statistics(finished=finished)
         await self._device.discover_commands(retry=True)
         return self._device.attributes

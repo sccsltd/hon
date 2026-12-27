@@ -5,6 +5,7 @@ from typing import Any
 
 from . import _verify_control
 from .const import DOMAIN
+from homeassistant.const import EntityCategory
 from .device import HonDevice, STICKY_PARAMETERS
 from .parameter import HonParameterRange
 from .base import HonBaseCoordinator, HonBaseSwitchEntity
@@ -37,6 +38,10 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
     appliances = []
     for appliance in hon.appliances:
         coordinator = await hon.async_get_coordinator(appliance)
+        if realtime := getattr(hon, "realtime", None):
+            if capture := realtime.capture_for(coordinator.device.mac_address):
+                appliances.append(HonCaptureSwitch(coordinator.device, capture))
+
         def add_controls(coord=coordinator, item=appliance):
             async_add_entities(_controls(hass, coord, entry, item))
 
@@ -260,3 +265,36 @@ class HonSwitchEntity(HonBaseSwitchEntity, RestoreEntity):
         self._attr_is_on = self.is_on
         if update:
             self.async_write_ha_state()
+
+
+class HonCaptureSwitch(SwitchEntity):
+    """Control only the in-memory recorder, including during cloud outages."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Record MQTT diagnostics"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
+    _attr_icon = "mdi:record-rec"
+
+    def __init__(self, device, capture):
+        self._capture = capture
+        self._attr_unique_id = f"{device.mac_address}_hon_record_mqtt"
+        self._attr_device_info = device.device_info
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self._capture.on_change = self.async_write_ha_state
+
+    async def async_will_remove_from_hass(self):
+        self._capture.on_change = None
+        await super().async_will_remove_from_hass()
+
+    @property
+    def is_on(self):
+        return self._capture.active
+
+    async def async_turn_on(self, **kwargs):
+        self._capture.start()
+
+    async def async_turn_off(self, **kwargs):
+        self._capture.stop()

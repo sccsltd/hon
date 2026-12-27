@@ -49,6 +49,8 @@ class CycleTracker:
         self._lock = asyncio.Lock()
         self._dirty = False
         self._disconnected = set()
+        # Never infer a start across a restart from a stored checkpoint.
+        self._last_ready = {}
         self._candidates = {}
         self.reminders = entry.options.get(CONF_REMINDERS, False) is True
 
@@ -102,6 +104,10 @@ class CycleTracker:
             previous = old.get("mode")
             cycle = old.get("cycle_id")
             started = old.get("started")
+            estimated = old.get("start_estimated", False)
+            ready_at = self._last_ready.pop(key, None)
+            if mode in {"1", "4", "5"}:
+                self._last_ready[key] = now
             program = str(device.get("prCode") or "").strip()
             if program.upper() in {"0", "NULL", "N/A", "NONE", "UNKNOWN", "UNAVAILABLE"}:
                 program = ""
@@ -129,6 +135,7 @@ class CycleTracker:
                 # Its start time and the previous cycle's outcome are both unknown.
                 cycle = uuid4().hex
                 started = None
+                estimated = False
                 label = device.getProgramName() or program
             if mode == "2":
                 if not cycle:
@@ -136,6 +143,12 @@ class CycleTracker:
                     if previous in {"1", "4", "5", "7"} and not recovery:
                         started = now
                         events.append(("hon_cycle_started", cycle, None))
+                    elif (recovery and previous in {"1", "4", "5"} and ready_at is not None
+                          and 0 <= now - ready_at <= RESTART_CONFIRMATION):
+                        # Use the first verified running sample as an upper bound.
+                        # A recovery must not emit a delayed start announcement.
+                        started = now
+                        estimated = True
                 label = device.getProgramName() or label
             elif mode == "7":
                 if cycle and previous in {"2", "3", "9"} and not mismatch:
@@ -144,6 +157,7 @@ class CycleTracker:
                     history = [{
                         "id": cycle, "code": old.get("program") or program,
                         "programme": label or old.get("program") or program or None,
+                        "start_estimated": estimated,
                         "started": started, "finished": now, "recovered": recovery,
                         "minutes": max(0, round((now - started) / 60)) if started else None,
                     }, *history[:HISTORY_LIMIT - 1]]
@@ -169,6 +183,7 @@ class CycleTracker:
             state = {"mode": mode, "cycle_id": cycle, "fault": fault,
                      "program": (program or old.get("program")) if cycle else None,
                      "verify_program": bool(cycle and verify_program and not program),
+                     "start_estimated": bool(cycle and estimated),
                      "started": started if cycle else None, "label": label if cycle else None,
                      "history": history, "faults": faults, "reminder": reminder}
             checkpoint = CHECKPOINT_INTERVAL if cycle else 3600
