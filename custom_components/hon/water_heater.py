@@ -140,7 +140,7 @@ class HonWaterHeaterEntity(CoordinatorEntity, WaterHeaterEntity):
         # Watcher running: data may still reflect the pre-command state
         if self._watcher is not None:
             return
-        if self._coordinator.data is False:
+        if self._coordinator.data is False and self._coordinator.last_update_success:
             return
         self._update_from_device()
 
@@ -240,8 +240,6 @@ class HonHwWaterHeaterEntity(HonWaterHeaterEntity):
         )
 
     def _is_on(self) -> bool:
-        # settings_command() (called in the parent constructor) writes typed
-        # values back into the parameters, so "1" may now be the int 1.
         return str(self._device.get("onOffStatus")) == "1"
 
     def _update_from_device(self, write=True):

@@ -1,26 +1,21 @@
-# hOn
-[![GitHub](https://img.shields.io/github/license/gvigroux/hon?color=green)](https://github.com/gvigroux/hon/blob/main/LICENSE)
+# hOn for Home Assistant
 
-<a href="https://www.buymeacoffee.com/gvigroux"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=gvigroux&button_colour=5F7FFF&font_colour=ffffff&font_family=Cookie&outline_colour=000000&coffee_colour=FFDD00" /></a>
-
-Home Assistant component supporting all devices integrated with hOn cloud.
-- 2023/03/23 - I've decided to upgrade the main branch from the 'Full-Rework' branch. The old code is inside the legacy branch.
-This move is mandatory to be able maange all devices (even unknown).
-I hope that all the peoples that added their devices will test and upgrade this branch. Thanks :)
-- 2023/04/12 - Change directory structure to be HACS compliant
-
-## pre-requisite
-Your appliances must be controlled by the hOn mobile application
-supported device: Haier Climate tested
+This fork of [gvigroux/hon](https://github.com/gvigroux/hon) adds laundry cycle history, optional MQTT updates and recovery from cloud outages. It uses the same `hon` domain. Only install one copy at a time.
 
 ## Installation
 
-1. Create a directory ‘hon’ containing the code of the custom_components/hon folder in your `custom_components` directory. 
-2. OR you can add it through HACS > Integration > ... (top right) > Add custom depot > https://github.com/gvigroux/hon
-3. Restart HA
-4. Go to `Settings` - `Devices and Services` and `Add integration`. Search for `hOn` in search bar and select it
-5. Configure the integration with your hOn username and password
-6. Now you can see one new integration named with your email account with the entities and devices registered with hOn App. You can now add this entities in you panel
+Use Home Assistant Core 2026.8.0 or newer and an account with appliances in the hOn mobile app. Back up your current integration before switching versions.
+
+- **Manual installation** — Download the component ZIP from [releases](https://github.com/sccsltd/hon/releases). Extract it into `config/custom_components/hon` with `manifest.json` directly inside that folder.
+- **HACS** — Add `https://github.com/sccsltd/hon` as a custom repository of type Integration. Select the exact prerelease version if offered. If only the default branch is shown, use the component ZIP for that beta. Avoid letting two repositories manage the same directory.
+
+Restart Home Assistant. For a new installation, open **Settings → Devices & services → Add integration**, select **hOn** and sign in. If hOn is already configured, check the existing devices before adding another entry.
+
+See the [laundry guide](LAUNDRY.md) for options, diagnostics, offline tests and rollback. MQTT and reminder events are disabled by default. The [hOn icon](https://github.com/home-assistant/brands/blob/master/custom_integrations/hon/icon.png) comes from the Home Assistant brands repository.
+
+## Upstream device guide
+
+The examples and device reports below are from the original project. Starting a programme can operate a real appliance.
 
 ## How to run any program?
 

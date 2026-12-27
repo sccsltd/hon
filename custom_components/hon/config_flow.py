@@ -1,7 +1,6 @@
 
 import logging
 import voluptuous as vol
-import aiohttp
 
 from .hon import HonConnection
 from typing import Any
@@ -18,7 +17,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 
-from .const import DOMAIN, CONF_ID_TOKEN, CONF_FRAMEWORK, CONF_COGNITO_TOKEN, CONF_REFRESH_TOKEN
+from .const import CONF_ADAPTIVE, CONF_REMINDERS, CONF_REALTIME, DOMAIN, CONF_ID_TOKEN, CONF_FRAMEWORK, CONF_COGNITO_TOKEN, CONF_REFRESH_TOKEN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +26,11 @@ class HonFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return HonOptionsFlow()
 
     def __init__(self):
         self._email     = None
@@ -50,9 +54,8 @@ class HonFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         hon = HonConnection(None, None, self._email, self._password)
         try:
             auth_ok = await hon.async_authorize()
-        except aiohttp.ClientConnectorError:
-            auth_ok = False
-        await hon.async_close()
+        finally:
+            await hon.async_close()
         if not auth_ok:
             errors["base"] = "auth_error"
             return self.async_show_form(step_id="user",data_schema=vol.Schema({vol.Required(CONF_EMAIL): str,vol.Required(CONF_PASSWORD): str}), errors=errors)
@@ -95,9 +98,8 @@ class HonFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             hon = HonConnection(None, None, config_entry.unique_id, user_input[CONF_PASSWORD])
             try:
                 auth_ok = await hon.async_authorize()
-            except aiohttp.ClientConnectorError:
-                auth_ok = False
-            await hon.async_close()
+            finally:
+                await hon.async_close()
             if not auth_ok:
                 errors = {}
                 errors["base"] = "auth_error"
@@ -139,4 +141,20 @@ class HonFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+        )
+
+
+class HonOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Configure optional, read-only laundry event notifications."""
+
+    async def async_step_init(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(data={**self.config_entry.options, **user_input})
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Required(CONF_REALTIME, default=self.config_entry.options.get(CONF_REALTIME, False)): bool,
+                vol.Required(CONF_ADAPTIVE, default=self.config_entry.options.get(CONF_ADAPTIVE, True)): bool,
+                vol.Required(CONF_REMINDERS, default=self.config_entry.options.get(CONF_REMINDERS, False)): bool,
+            }),
         )

@@ -1,0 +1,78 @@
+# hOn 0.8.8-beta.4
+
+This fork builds on 0.8.7. Existing entity IDs and numeric mode values are retained.
+
+## New in beta.4
+
+- MQTT reports a connection only after the broker accepts every requested topic. A rejected subscription, missing acknowledgement or network failure triggers a reconnect with a fresh signature. Retries back off from 30 seconds to ten minutes and reset after a minute of stable connectivity.
+- An HTTP 401 on a read triggers a shared login and one retry. Repeated rejections are rate limited. Commands are never replayed, even when a login expires during a start.
+- Remote starts are blocked during confirmation of a possible new cycle. If a different programme is already active after a gap, it receives a new cycle ID and an unknown start time. No start or finish is invented for the gap. Two uses of the same programme may still be indistinguishable.
+- During a cloud outage, adaptive polling waits 60, 60, 120, 240 and then 300 seconds between attempts. The first successful poll restores the usual interval.
+- See [installation instructions](README.md#installation) for the component ZIP and HACS.
+
+## New in beta.3
+
+- Laundry start actions reject overlapping starts and block another start on that appliance for ten seconds after the request, including an uncertain delivery. Other appliances can start independently.
+- A brief Running reading within three minutes of a finish needs a second reading at least ten seconds later unless the programme code changes. A confirming poll is requested after 15 seconds with adaptive polling enabled. This is a heuristic because some models expose no unique cycle identifier.
+- Start time survives restarts when the integration saw the cycle begin. Joining an already running cycle leaves its original start time unknown. Paused cycles keep their minutes remaining and clear the estimated finish until resumed.
+- The Laundry summary sensor stores the ten latest completed cycles and ten latest faults per appliance. The elapsed duration includes pauses. Recovered completions use the time observed by Home Assistant, so their timestamps are estimates. A confirmed finish after a disconnect refreshes the counters.
+- Adaptive polling defaults to 30 seconds for running and ending, 120 for ready and finished, and 60 for other states. A pending reminder uses 30 seconds. Disable adaptive polling in Configure to keep a fixed 60 seconds.
+- Unload reminders are **off by default**. When enabled, an observed finish with a closed door can send one `hon_unload_reminder` event at the first verified poll after 15 minutes. Opening the door, missing door data, a fault, a new cycle, a restart or a failed poll cancels the pending reminder. The integration cannot detect door openings that the appliance never reports. No speaker or phone notification is configured.
+
+## What changed
+
+- A single failed cloud poll keeps the last good state if that snapshot was less than 90 seconds old when the poll failed. A second consecutive failure or an older snapshot marks the appliance unavailable. A valid update restores availability. A device that fails initial discovery is retried separately while working appliances load.
+- Washers and tumble dryers in Ready (1) or Finished (7) show zero minutes remaining, with start and end timestamps cleared. Washers do the same in Error (6). Paused and delayed cycles retain their time.
+- Programme statistics refresh on a transition from Running, Paused or Ending to Finished, and every 12 hours. Failure of the statistics request preserves the previous counters.
+- Actions accept single IDs or lists. Check any automation that previously appeared to do nothing before enabling it. A valid scalar target can now start a real appliance.
+- Invalid explicit programme settings fail before dispatch. Enum values accept numeric inputs such as 30 and 400. Cloud rejection or an ambiguous reply raises an error. Check the appliance before retrying an uncertain delivery. Multi-appliance calls validate targets first, but successful sends cannot be rolled back if a later appliance fails.
+- Login renewal is shared across appliances on the same account. Failed renewals back off from 30 seconds to ten minutes.
+- Unknown or malformed numeric readings now appear as unknown. Binary sensors accept both numeric and text status values. The wash count retains its existing offset and cannot drop below zero.
+- Failed command discovery retries on healthy polls after 1, 2, 4, 8, 16 and then 30 minutes. Recovered controls are added without a manual reload. The integration never retries a start command automatically.
+
+## Laundry events
+
+The following Home Assistant events are enabled for washing machines (WM), tumble dryers (TD) and combined washer dryers (WD). They work with polling alone.
+
+| Event | When it fires |
+| --- | --- |
+| `hon_cycle_started` | An observed change from Ready, Scheduled or Finished to Running. Resuming a paused cycle stays silent. |
+| `hon_cycle_finished` | An appliance previously observed running reaches Finished, including after a pause or a short interruption. |
+| `hon_fault_detected` | A new nonzero fault appears after initial observation. Repeated readings are suppressed until a different code or a confirmed clear. |
+
+Each event carries `appliance_type`, `config_entry_id`, `cycle_id` and `recovered`. The integration adds `device_id` when the registry has a matching device. Faults add `error_code` and may have a null cycle ID outside a cycle. The locally assigned cycle ID lets consumers match a start with a finish.
+
+Home Assistant stores the last observed mode, programme code, cycle ID, fault and checkpoint time privately for each appliance. Running cycles are saved on changes and on the first valid poll after five minutes without a save. Removing the account deletes its cycle records. Startup events wait until Home Assistant has started.
+
+Only a stored active cycle seen within two hours can produce a recovered finish. A conflicting programme code suppresses a recovered finish when both readings include a code. The first observation of an already finished machine stays silent. A new cycle that starts and finishes entirely during an outage cannot be identified reliably.
+
+## Diagnostics
+
+Each appliance reports connection health, the last successful snapshot time and cloud response time. Laundry appliances also report MQTT status. When the listener is enabled, its attributes show acknowledged and expected topic counts, the last non-retained message time for the appliance and successful account reconnects since setup. A quiet appliance can stay connected without sending any messages. The values update with coordinator refreshes. Health is `online`, `offline` for an explicitly disconnected appliance, `stale` after a single bridged failure or `unreachable` after a failed refresh. Downloadable integration diagnostics include command discovery status and consecutive failures. They omit identifiers, login details and raw cloud payloads.
+
+## Optional real-time laundry updates
+
+In Home Assistant, open **Settings → Devices & services → hOn → Configure** and enable **Enable real-time laundry updates**. Leave it off for ordinary polling. The option uses the hOn cloud's read-only event channel and does not require a local MQTT broker.
+
+The listener requests a fresh snapshot when it sees a relevant change in mode, phase, fault, remote control, power or presence. It ignores retained messages and limits requests to one per appliance every five seconds. A burst queues one final refresh at the end of the five-second interval. Events cannot write a new state directly. If notifications are missing or delayed, updates continue through polling.
+
+This feature adapts the transport from [upstream PR 410](https://github.com/gvigroux/hon/pull/410). Availability of topics and delivery speed depend on the appliance and account. The listener and commands have been tested offline with simulated responses.
+
+## Manual installation and rollback
+
+1. Back up the existing `config/custom_components/hon` directory outside `custom_components`.
+2. Extract the package contents into `config/custom_components/hon`. The file `manifest.json` should sit directly in that directory. Restart Home Assistant.
+3. Check the integration loads, verify the washer and dryer states against the appliances and observe the next normal cycle. A direct mode change from 2 to 7 should give one finish event. A longer outage can still hide a finish, as a return from unavailable is deliberately excluded by a direct-transition rule.
+4. To revert, restore the original directory from the backup and restart Home Assistant. A HACS update from the upstream repository can also overwrite local changes.
+
+## Offline tests
+
+Run the following in an isolated Linux environment. This build was tested with Python 3.14.4 and Home Assistant Core 2026.8.0 and 2026.12.3.
+
+```sh
+python -m pip install -r tests/requirements.txt "homeassistant==2026.12.3"
+python -m pytest -q
+python scripts/package.py
+```
+
+The local tests use simulated cloud replies, local Home Assistant storage and a mocked MQTT connection. No live account or appliance is required.

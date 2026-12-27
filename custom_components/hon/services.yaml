@@ -367,7 +367,7 @@ turn_on_dishwasher:
 
 turn_on_washingmachine:
   name: start the washing machine program
-  description: Start ta program with chosen options
+  description: Start a program with chosen options
 
   fields:
     device:
@@ -391,7 +391,7 @@ turn_on_washingmachine:
       description: Set the program temperature (30° by default)
       required: false
       advanced: false
-      default: "30°"
+      default: "30"
       selector:
         select:
           options:
@@ -413,7 +413,7 @@ turn_on_washingmachine:
       description: Active the keep fresh option (deactivated by default)
       required: false
       advanced: false
-      default: "No"
+      default: "0"
       selector:
         select:
           options:
@@ -440,7 +440,7 @@ turn_on_washingmachine:
       description: Set the program SpinSpeed (400 by default)
       required: false
       advanced: false
-      default: "400 rpm"
+      default: "400"
       selector:
         select:
           options:
@@ -462,7 +462,7 @@ turn_on_washingmachine:
       description: Set the cleaning phase duration (15 minutes by default)
       required: false
       advanced: false
-      default: "15 min"
+      default: "15"
       selector:
         select:
           options:
@@ -636,8 +636,8 @@ send_custom_request:
           integration: hon
     parameters:
       name: Parameters
-      description: 'List of parameters to send to the device. To turn OFF: {"onOffStatus": "0", "machMode": "1"}. Default command is for a Climate '
-      default: '{"specialMode":"0","heatAccumulationStatus":"0","echoStatus":"0","healthMode":"0","tempSel":"21.00","humidificationStatus":"0","tempUnit":"0","humiditySel":"30","pmvStatus":"0","screenDisplayStatus":"1","windDirectionVertical":"5","lightStatus":"0","energySavingStatus":"0","lockStatus":"0","machMode":"1","windDirectionHorizontal":"0","freshAirStatus":"0","pm2p5CleaningStatus":"0","windSpeed":"5","ch2oCleaningStatus":"0","electricHeatingStatus":"0","onOffStatus":1,"energySavePeriod":"15","intelligenceStatus":"0","halfDegreeSettingStatus":"0","rapidMode":"0","operationName":"grSetDAC","silentSleepStatus":"0","voiceSignStatus":"0","voiceStatus":"0","muteStatus":"0","10degreeHeatingStatus":"0","windSensingStatus":"0","selfCleaning56Status":"0","humanSensingStatus":"0","selfCleaningStatus":"0"}'
+      description: Enter the parameters supported by the selected appliance.
+      default: "{}"
       required: true
       advanced: false
       selector:

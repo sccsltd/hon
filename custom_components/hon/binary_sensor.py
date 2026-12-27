@@ -129,7 +129,7 @@ class HonBaseOnOff(HonBaseBinarySensorEntity):
 
     def coordinator_update(self):
         if self._device.has("onOffStatus"):
-            self._attr_is_on = self._device.get("onOffStatus") == "1"
+            self._attr_is_on = self._device.get_bool("onOffStatus")
         else:
             self._attr_is_on = self._device.get("attributes.lastConnEvent.category") == "CONNECTED"
 
@@ -146,7 +146,7 @@ class HonBaseDishWasherDoorStatus(HonBaseBinarySensorEntity):
         return super().available and self._device.get("attributes.lastConnEvent.category") != "DISCONNECTED"
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get("doorStatus") == "1"
+        self._attr_is_on = self._device.get_bool("doorStatus")
 
 class HonBaseDoorStatus(HonBaseBinarySensorEntity):
     def __init__(self, hass, coordinator, entry, appliance, zone, zone_name) -> None:
@@ -189,7 +189,8 @@ class HonBaseDoorLockStatus(HonBaseBinarySensorEntity):
         self._attr_device_class = BinarySensorDeviceClass.LOCK
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get("doorLockStatus") == "0"
+        locked = self._device.get_bool("doorLockStatus")
+        self._attr_is_on = None if locked is None else not locked
 
 
 class HonBaseChildLockStatus(HonBaseBinarySensorEntity):
@@ -200,7 +201,8 @@ class HonBaseChildLockStatus(HonBaseBinarySensorEntity):
         self._attr_device_class = BinarySensorDeviceClass.LOCK
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get("lockStatus") == "0"
+        locked = self._device.get_bool("lockStatus")
+        self._attr_is_on = None if locked is None else not locked
 
 class HonBasePreheating(HonBaseBinarySensorEntity):
     def __init__(self, hass, coordinator, entry, appliance) -> None:
@@ -225,7 +227,7 @@ class HonBaseMuteStatus(HonBaseBinarySensorEntity):
         self._attr_icon = "mdi:volume-off"
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get("muteStatus") == "1"
+        self._attr_is_on = self._device.get_bool("muteStatus")
 
 
 class HonBasePauseStatus(HonBaseBinarySensorEntity):
@@ -235,7 +237,7 @@ class HonBasePauseStatus(HonBaseBinarySensorEntity):
         self._attr_icon = "mdi:pause-circle"
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get("pause") == "1"
+        self._attr_is_on = self._device.get_bool("pause")
 
 
 class HonHobZoneOnOff(HonBaseBinarySensorEntity):
@@ -245,7 +247,7 @@ class HonHobZoneOnOff(HonBaseBinarySensorEntity):
         self._attr_device_class = BinarySensorDeviceClass.POWER
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get(self._key) == "1" 
+        self._attr_is_on = self._device.get_bool(self._key)
 
 
 class HonHobZonePanPresence(HonBaseBinarySensorEntity):
@@ -256,7 +258,7 @@ class HonHobZonePanPresence(HonBaseBinarySensorEntity):
         self._attr_icon = "mdi:pot-steam"
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get(self._key) == "1" 
+        self._attr_is_on = self._device.get_bool(self._key)
 
 
 class HonHobZoneHotStatus(HonBaseBinarySensorEntity):
@@ -267,4 +269,4 @@ class HonHobZoneHotStatus(HonBaseBinarySensorEntity):
         self._attr_icon = "mdi:thermometer-chevron-up"
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get(self._key) == "1" 
+        self._attr_is_on = self._device.get_bool(self._key)

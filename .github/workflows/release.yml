@@ -1,24 +1,60 @@
-name: Release
+name: Test and package hOn
 
 on:
+  push:
+  pull_request:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
-  release-zip:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        core: ["2026.8.0", "2026.12.3"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+      - name: Install test dependencies
+        run: |
+          python -m pip install -r tests/requirements.txt "homeassistant==${{ matrix.core }}"
+          python -m pip check
+      - name: Run offline tests from the extracted ZIP
+        run: |
+          package="$(python scripts/package.py)"
+          dest="$(mktemp -d)"
+          mkdir -p "$dest/custom_components/hon"
+          python -m zipfile -e "$package" "$dest/custom_components/hon"
+          cp -r tests "$dest/"
+          cd "$dest"
+          python -m pytest -q
+
+  attach:
+    if: github.event_name == 'release'
+    needs: test
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
-
-      - name: ZIP Component Dir
-        run: |
-          cd ${{ github.workspace }}/custom_components/hon
-          zip -r hon_integration.zip ./
-      - name: Upload zip to release
-        uses: svenstaro/upload-release-action@v2
+      - uses: actions/checkout@v7
         with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ${{ github.workspace }}/custom_components/hon/hon_integration.zip
-          asset_name: hon_integration.zip
-          tag: ${{ github.ref }}
-          overwrite: true
+          persist-credentials: false
+      - name: Attach the component archive unless already supplied
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          package="$(python3 scripts/package.py --tag "$RELEASE_TAG")"
+          assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          if ! grep -Fxq "$(basename "$package")" <<< "$assets"; then
+            gh release upload "$RELEASE_TAG" "$package"
+          fi

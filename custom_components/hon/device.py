@@ -1,10 +1,15 @@
 import logging
+import math
+import time
 
-from homeassistant.helpers.update_coordinator import (DataUpdateCoordinator,CoordinatorEntity)
+import aiohttp
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+
+from homeassistant.helpers.update_coordinator import CoordinatorEntity, UpdateFailed
 
 from .const import DOMAIN, APPLIANCE_DEFAULT_NAME
 from .command import HonCommand
-from .parameter import HonParameterFixed, HonParameterEnum
+from .parameter import HonParameterFixed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,7 +43,13 @@ class HonDevice(CoordinatorEntity):
         self._appliance_model       = {}
         self._attributes            = {}
         self._statistics            = {}
+        self._next_statistics = 0.0
+        self._retry_commands = None
+        self._command_delay = 60
+        self._command_listeners = []
         self._sticky_parameters     = {}
+        self.start_pending = False
+        self.start_blocked_until = 0.0
 
 
     def __getitem__(self, item):
@@ -88,14 +99,27 @@ class HonDevice(CoordinatorEntity):
     def get(self, item, default=None):
         try:
             return self[item]
-        except (KeyError, IndexError):
+        except (KeyError, IndexError, TypeError):
             return default
     
     def getInt(self, item):
-        return int(self.get(item,0))
+        value = self.getFloat(item)
+        return int(value) if value is not None and value.is_integer() else None
 
     def getFloat(self, item):
-        return float(self.get(item,0))
+        try:
+            value = float(self.get(item))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) else None
+
+    def get_bool(self, item):
+        value = self.get(item)
+        if value in (1, "1"):
+            return True
+        if value in (0, "0"):
+            return False
+        return None
 
     def has(self, item, default=None):
         return self.get(item) != None
@@ -144,33 +168,38 @@ class HonDevice(CoordinatorEntity):
         
         return None
 
-    """    
     async def load_context(self):
+        """Build a complete snapshot before replacing any known good state."""
         data = await self._hon.async_get_context(self)
-        #_LOGGER.warning(data)
-        self._attributes = data
-        for name, values in self._attributes.pop("shadow", {'NA': 0}).get("parameters").items():
-            self._attributes.setdefault("parameters", {})[name] = values["parNewVal"]
-    """
-    async def load_context(self):
-        data = await self._hon.async_get_context(self)
-        self._attributes = data or {}
-
-        shadow = self._attributes.pop("shadow", None)
-        if not shadow:
-            _LOGGER.warning("Unable to get device context: no shadow data in: %s", self._attributes)
-            return
-
-        parameters = shadow.get("parameters")
-        if not parameters:
-            _LOGGER.warning("Unable to get device context: no parameters in shadow data. %s", self._attributes)
-            return
-
-        for name, values in parameters.items():
-            self._attributes.setdefault("parameters", {})[name] = values.get("parNewVal")
-
+        shadow = data.get("shadow") if isinstance(data, dict) else None
+        fields = shadow.get("parameters") if isinstance(shadow, dict) else None
+        if not isinstance(fields, dict) or not fields:
+            raise UpdateFailed("Missing hOn appliance state")
+        values = {}
+        for name, item in fields.items():
+            if not isinstance(item, dict) or "parNewVal" not in item:
+                raise UpdateFailed("Incomplete hOn parameter data")
+            values[name] = item["parNewVal"]
+        if not any(value is not None for value in values.values()):
+            raise UpdateFailed("Empty hOn parameter data")
+        if (self.appliance_type in ("WM", "WD", "TD") and self.has("machMode")
+                and values.get("machMode") in (None, "")):
+            raise UpdateFailed("Missing laundry mode")
+        for key in ("machMode", "remainingTimeMM", "delayTime"):
+            if self.appliance_type in ("WM", "WD", "TD") and key in values:
+                try:
+                    int(values[key])
+                except (ValueError, TypeError, OverflowError) as err:
+                    if values[key] is None and not self.has(key):
+                        values.pop(key)
+                    else:
+                        raise UpdateFailed(f"Invalid laundry field: {key}") from err
+        snapshot = dict(data)
+        snapshot.pop("shadow")
+        snapshot["parameters"] = values
+        self._attributes = snapshot
         self._apply_sticky()
-            
+
     @property
     def data(self):
         return {"attributes": self.attributes, "appliance": self.appliance, "statistics": self.statistics, **self.parameters}
@@ -227,74 +256,51 @@ class HonDevice(CoordinatorEntity):
                 result.setdefault(name, {})[key] = parameter.value
         return result
         
-    """ 
-    def update_command(self, command, parameters):
-        for key in command.parameters.keys():
-            if( key in parameters 
-                and command.parameters.get(key).value != parameters.get(key) 
-                and not isinstance(command.parameters.get(key), HonParameterFixed)):
-
-                if( isinstance(command.parameters.get(key), HonParameterEnum) and parameters.get(key) not in command.parameters.get(key).values): 
-                    _LOGGER.warning(f"Unable to update parameter [{key}] with value [{parameters.get(key)}] because not in range {command.parameters.get(key).values}. Use default instead.")
-                else:
-                    command.parameters.get(key).value = parameters.get(key) """
-
-    def update_command(self, command, parameters):
-        for key in command.parameters.keys():
-            param = command.parameters.get(key)
-
-            if (key not in parameters or isinstance(param, HonParameterFixed)):
-                continue
-
-            new_val = parameters.get(key)
-            if param.value == new_val:
-                continue
-
-            try:
-                param.value = new_val
-
-            except Exception as e:
-                _LOGGER.warning("Update_command: Invalid %s=%s (%s)", key, new_val, e)
-
-                # 👉 fallback intelligent
-                if hasattr(param, "default"):
-                    try:
-                        param.value = param.default
-                        _LOGGER.warning("Update_command: Use Fallback %s -> default %s", key, param.default)
-                    except Exception:
-                        pass
-
-    def settings_command(self, parameters = {}):
-        if( "settings" not in self._commands ):
-            raise ValueError("No command to update settings of the device")
-        command = self._commands.get("settings")
-        self.update_command(command, self.attributes.get("parameters", {}))
-        self._remember_sticky(parameters)
-        self.update_command(command, parameters)
-
-        # Update for next command (in case no refresh happens yet)
-        for key in command.parameters.keys():
-            self.attributes.setdefault("parameters", {})[key] = command.parameters.get(key).value
-
-        return command
-
-    def start_command(self, program = None, parameters = {}):
-        if( "startProgram" not in self._commands ):
-            raise ValueError("No command to start the device")
-        command = self._commands.get("startProgram")
+    def _prepare_command(self, name, parameters, program=None):
+        """Stage changes separately so invalid or rejected calls leave no state behind."""
+        template = self._commands.get(name)
+        if template is None:
+            raise ServiceValidationError(f"{self.name} does not support {name}")
         if program is not None:
-            command.set_program(program)
-        # Return the new default command
-        command = self._commands.get("startProgram")
-        self.update_command(command, self.attributes.get("parameters", {}))
-        self._remember_sticky(parameters)
-        self.update_command(command, parameters)
-    
-        # Update for next command (in case no refresh happens yet)
-        for key in command.parameters.keys():
-            self.attributes.setdefault("parameters", {})[key] = command.parameters.get(key).value
+            programs = template.get_programs()
+            if not isinstance(program, str) or program not in programs:
+                raise ServiceValidationError(f"Choose a valid programme for {self.name}: {', '.join(programs)}")
+            template = programs[program]
+        command = template.copy_for_send()
+        current = self.attributes.get("parameters", {})
+        for key, param in command.parameters.items():
+            if key == "program" or key not in current or isinstance(param, HonParameterFixed):
+                continue
+            try:
+                param.value = current[key]
+            except (ValueError, TypeError, OverflowError):
+                # A cloud snapshot may contain idle values outside the programme range.
+                _LOGGER.debug("Ignoring incompatible reported value for %s", key)
 
+        for key, value in (parameters or {}).items():
+            param = command.parameters.get(key)
+            if param is None or key == "program":
+                raise ServiceValidationError(f"Unsupported {name} parameter: {key}")
+            try:
+                param.value = value
+            except (ValueError, TypeError, OverflowError) as err:
+                raise ServiceValidationError(f"Invalid {key} for {self.name}: {err}") from err
+        command.requested_keys = set(parameters or {})
         return command
+
+    def command_accepted(self, name, parameters):
+        if name in ("settings", "startProgram"):
+            # Never invent cycle transitions from the programme's default values.
+            state_fields = {"program", "machMode", "prPhase", "errors", "error", "remainingTimeMM"}
+            values = {k: str(v) for k, v in parameters.items() if k not in state_fields}
+            self.attributes.setdefault("parameters", {}).update(values)
+            self._remember_sticky(values)
+
+    def settings_command(self, parameters=None):
+        return self._prepare_command("settings", parameters)
+
+    def start_command(self, program=None, parameters=None):
+        return self._prepare_command("startProgram", parameters, program)
 
     def get_setting(self, setting_key):
         command_name, parameter_key = setting_key.split(".", 1)
@@ -310,50 +316,90 @@ class HonDevice(CoordinatorEntity):
             return False
         return parameter_key in command.parameters
 
-    def stop_command(self, parameters = {}):
-        if( "stopProgram" in self._commands ):
-            command = self._commands.get("stopProgram")
-            self.update_command(command, self.attributes["parameters"])
-            self.update_command(command, parameters)
-            return command
-        raise ValueError("No command to stop the device")
+    def stop_command(self, parameters=None):
+        return self._prepare_command("stopProgram", parameters)
+
+    @property
+    def command_status(self):
+        if self._retry_commands is not None:
+            return "retrying"
+        return "ready" if self._commands else "unsupported"
+
+    def on_commands_ready(self, listener):
+        if self._retry_commands is not None:
+            self._command_listeners.append(listener)
+
+    async def discover_commands(self, *, retry=False):
+        """Retry temporary failures on healthy polls, without reloading the account."""
+        if retry and (self._retry_commands is None or time.monotonic() < self._retry_commands):
+            return
+        try:
+            await self.load_commands()
+        except (UpdateFailed, HomeAssistantError, aiohttp.ClientError, TimeoutError,
+                ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            self._retry_commands = time.monotonic() + self._command_delay
+            self._command_delay = min(1800, self._command_delay * 2)
+            if not retry:
+                _LOGGER.warning("Command discovery failed for %s, will retry", self.name)
+            return
+        self._retry_commands = None
+        listeners, self._command_listeners = self._command_listeners, []
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("Could not add recovered controls for %s", self.name)
 
     async def load_commands(self):
         commands = await self._hon.load_commands(self._appliance)
-
         if not commands:
-            # Some appliances (e.g. a Haier TV) legitimately return no command
-            # set. That's a normal state, not an error worth alarming about.
-            _LOGGER.debug(
-                "No command set returned for %s (type %s); skipping command setup.",
-                self._name, self._type_name,
-            )
+            # Some devices genuinely have no commands. Laundry normally has a catalogue.
+            if self.appliance_type in ("WM", "WD", "TD"):
+                raise UpdateFailed("Empty laundry command catalogue")
             return
-
-        try:
-            self._appliance_model = commands.pop("applianceModel")
-        except KeyError:
-            _LOGGER.error(f"Unable to load device commands. Please try to restart. Current value: [{commands}]")
-            return
-
-        for item in ["options", "dictionaryId"]:
-            commands.pop(item)
+        commands = dict(commands)
+        model = commands.pop("applianceModel")
+        if not isinstance(model, dict):
+            raise UpdateFailed("Invalid appliance model")
+        parsed = {}
+        for item in ("options", "dictionaryId"):
+            commands.pop(item, None)
 
         for command, attr in commands.items():
+            if not isinstance(attr, dict):
+                continue
             if "parameters" in attr:
-                self._commands[command] = HonCommand(command, attr, self._hon, self)
-            if "setParameters" in attr and "parameters" in attr[list(attr)[0]]:
-                self._commands[command] = HonCommand(command, attr.get("setParameters"), self._hon, self)
-            elif "parameters" in attr[list(attr)[0]]:
+                parsed[command] = HonCommand(command, attr, self._hon, self)
+            elif isinstance(attr.get("setParameters"), dict):
+                parsed[command] = HonCommand(command, attr["setParameters"], self._hon, self)
+            else:
                 multi = {}
-                for program, attr2 in attr.items():
-                    program = program.split(".")[-1].lower()
-                    cmd = HonCommand(command, attr2, self._hon, self, multi=multi, program=program)
+                for key, definition in attr.items():
+                    if not isinstance(definition, dict) or "parameters" not in definition:
+                        continue
+                    program = key.split(".")[-1].lower()
+                    cmd = HonCommand(command, definition, self._hon, self, multi=multi, program=program)
                     multi[program] = cmd
-                    self._commands[command] = cmd
+                    parsed[command] = cmd
 
-    async def load_statistics(self):
-        self._statistics = await self._hon.load_statistics(self)
+        self._appliance_model = model
+        self._commands = parsed
+
+    async def load_statistics(self, *, finished=False):
+        """Statistics are optional. A failure must not invalidate current mode."""
+        now = time.monotonic()
+        if not finished and now < self._next_statistics:
+            return
+        try:
+            result = await self._hon.load_statistics(self)
+            if not isinstance(result, dict) or not result:
+                raise UpdateFailed("Missing statistics")
+        except (UpdateFailed, HomeAssistantError, aiohttp.ClientError, TimeoutError, ValueError):
+            self._next_statistics = now + 300
+            _LOGGER.debug("Could not refresh hOn statistics")
+            return
+        self._statistics = result
+        self._next_statistics = now + 12 * 3600
 
     @property
     def device_info(self):

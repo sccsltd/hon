@@ -1,20 +1,25 @@
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
+    UpdateFailed,
     CoordinatorEntity,
 )
 
 from homeassistant.components.binary_sensor import ( BinarySensorEntity )
 from homeassistant.components.sensor import ( SensorEntity )
-from homeassistant.components.switch import SwitchEntityDescription, SwitchEntity
+from homeassistant.components.switch import SwitchEntity
 
 
 from homeassistant.core import callback
 from homeassistant.helpers.debounce import Debouncer
 import logging
 import re
-from datetime import timedelta
-from .const import DOMAIN, APPLIANCE_DEFAULT_NAME
-from .command import HonCommand
+import time
+
+import aiohttp
+from homeassistant.exceptions import HomeAssistantError
+from datetime import datetime, timedelta, timezone
+from .const import CONF_ADAPTIVE, DOMAIN, APPLIANCE_DEFAULT_NAME
+from .cycles import LAUNDRY
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,12 +30,13 @@ _LOGGER = logging.getLogger(__name__)
 REQUEST_REFRESH_COOLDOWN = 1.5
 
 class HonBaseCoordinator(DataUpdateCoordinator):
-    def __init__(self, hass, hon, appliance):
+    def __init__(self, hass, hon, appliance, *, config_entry=None):
         """Initialize my coordinator."""
         super().__init__(
             hass,
             _LOGGER,
             name="hOn Device",
+            config_entry=config_entry,
             update_interval=timedelta(seconds=60),
             request_refresh_debouncer=Debouncer(
                 hass, _LOGGER, cooldown=REQUEST_REFRESH_COOLDOWN, immediate=True
@@ -38,6 +44,14 @@ class HonBaseCoordinator(DataUpdateCoordinator):
         )
         self._hon       = hon
         self._device    = None
+        self._last_good = None
+        self._missed_poll = False
+        self.cycle_tracker = None
+        self.adaptive = (appliance.get("applianceTypeName") in LAUNDRY and
+                         (config_entry is None or config_entry.options.get(CONF_ADAPTIVE, True)))
+        self.last_success = None
+        self.response_ms = None
+        self.failed_polls = 0
         self._appliance = appliance
 
         try:
@@ -53,13 +67,50 @@ class HonBaseCoordinator(DataUpdateCoordinator):
 
 
     async def _async_update_data(self):
-        #data = await self._hon.async_get_context(self._device)
-        await self._device.load_context()
-
-        #data = await self._hon.async_get_state(self._mac, self._type_name)
-        #if( self._device != None ):
-        #    self._device.load_context(data)
-        #return data
+        started = time.monotonic()
+        initial = self._last_good is None
+        previous = self._device.get("machMode")
+        try:
+            await self._device.load_context()
+        except (UpdateFailed, HomeAssistantError, aiohttp.ClientError, TimeoutError, ValueError) as err:
+            self.failed_polls += 1
+            if self.adaptive:
+                delay = (60, 60, 120, 240, 300)[min(self.failed_polls - 1, 4)]
+                self.update_interval = timedelta(seconds=delay)
+            # Bridge one short cloud interruption without inventing a mode change.
+            # False tells the entity listeners to skip this snapshot.
+            if (self._last_good is not None and not self._missed_poll
+                    and time.monotonic() - self._last_good < 90):
+                self._missed_poll = True
+                _LOGGER.debug("Keeping last hOn state for one missed poll")
+                return False
+            raise UpdateFailed("Unable to refresh hOn appliance state") from err
+        self._last_good = time.monotonic()
+        self.last_success = datetime.now(timezone.utc)
+        self.response_ms = round((self._last_good - started) * 1000)
+        recovered = self.failed_polls > 0 or str(previous) == "0"
+        self.failed_polls = 0
+        self._missed_poll = False
+        if self.cycle_tracker is not None:
+            finished = await self.cycle_tracker.observe(self._device, recovery=initial or recovered)
+        else:
+            finished = (self._type_name in LAUNDRY and str(previous) in ("2", "3", "9")
+                        and str(self._device.get("machMode")) == "7")
+        if self.adaptive:
+            mode = str(self._device.get("machMode"))
+            interval = 60
+            if self.cycle_tracker and self.cycle_tracker.confirming(self._device):
+                interval = 15
+            elif mode in ("2", "9") or (self.cycle_tracker and self.cycle_tracker.record(self._device).get("reminder")):
+                interval = 30
+            elif mode in ("1", "7"):
+                interval = 120
+            if self._device.get("attributes.lastConnEvent.category") == "DISCONNECTED":
+                interval = 60
+            self.update_interval = timedelta(seconds=interval)
+        await self._device.load_statistics(finished=finished)
+        await self._device.discover_commands(retry=True)
+        return self._device.attributes
 
     @property
     def device(self):
@@ -71,10 +122,11 @@ class HonBaseCoordinator(DataUpdateCoordinator):
         self._device = value
 
     async def async_set(self, parameters):
-        await self._hon.async_set(self._mac, self._type_name, parameters)
+        if not await self._hon.async_set(self._mac, self._type_name, parameters):
+            raise HomeAssistantError("hOn rejected the command")
         
     def get(self, key):
-        return self.data.get(key, "")
+        return (self.data or {}).get(key, "")
 
 
     @property
@@ -126,13 +178,13 @@ class HonBaseBinarySensorEntity(CoordinatorEntity, BinarySensorEntity):
 
     @callback
     def _handle_coordinator_update(self):
-        if self._coordinator.data is False:
+        if self._coordinator.data is False and self._coordinator.last_update_success:
             return
         self.coordinator_update()
         self.async_write_ha_state()
 
     def coordinator_update(self):
-        self._attr_is_on = self._device.get(self._key) == "1"
+        self._attr_is_on = self._device.get_bool(self._key)
 
 class HonBaseSensorEntity(CoordinatorEntity, SensorEntity):
     def __init__(self, coordinator, appliance, key, sensor_name) -> None:
@@ -172,7 +224,7 @@ class HonBaseSensorEntity(CoordinatorEntity, SensorEntity):
 
     @callback
     def _handle_coordinator_update(self):
-        if self._coordinator.data is False:
+        if self._coordinator.data is False and self._coordinator.last_update_success:
             return
         self.coordinator_update()
         self.async_write_ha_state()
@@ -227,7 +279,7 @@ class HonBaseSwitchEntity(CoordinatorEntity, SwitchEntity):
             _LOGGER.warning(f"screenDisplayStatus value {self._device.get(self._key)}" )
         if( self._key == "echoStatus" ):
             _LOGGER.warning(f"echoStatus value {self._device.get(self._key)}" )
-        if self._coordinator.data is False:
+        if self._coordinator.data is False and self._coordinator.last_update_success:
             return
         self.coordinator_update()
         self.async_write_ha_state()

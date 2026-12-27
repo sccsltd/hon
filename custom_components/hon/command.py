@@ -1,15 +1,16 @@
 #All credits to https://github.com/Andre0512/pyhOn
 from .parameter import HonParameterFixed, HonParameterEnum, HonParameterRange, HonParameterProgram
 
-import logging
-_LOGGER = logging.getLogger(__name__)
+from copy import copy
+from homeassistant.exceptions import HomeAssistantError
 
 class HonCommand:
     def __init__(self, name, attributes, connector, device, multi=None, program=""):
         self._connector = connector
+        self.requested_keys = set()
         self._device = device
         self._name = name
-        self._multi = multi or {}
+        self._multi = multi if multi is not None else {}
         self._program = program
         self._description = attributes.get("description", "")
         self._parameters = self._create_parameters(attributes.get("parameters", {}))
@@ -28,7 +29,7 @@ class HonCommand:
                     result[parameter] = HonParameterEnum(parameter, attributes)
                 case "fixed":
                     result[parameter] = HonParameterFixed(parameter, attributes)
-        if self._multi:
+        if self._program:
             result["program"] = HonParameterProgram("program", self)
         return result
 
@@ -40,9 +41,19 @@ class HonCommand:
     def ancillary_parameters(self):
         return {key: parameter.value for key, parameter in self._ancillary_parameters.items()}
 
+    def copy_for_send(self):
+        command = copy(self)
+        command._parameters = {k: copy(param) for k, param in self.parameters.items()}
+        return command
+
     async def send(self):
         parameters = {name: parameter.value for name, parameter in self._parameters.items()}
-        return await self._connector.send_command(self._device, self._name, parameters, self.ancillary_parameters)
+        if not await self._connector.send_command(self._device, self._name, parameters, self.ancillary_parameters):
+            raise HomeAssistantError(f"hOn rejected {self._name}")
+        self._device.command_accepted(
+            self._name, {key: parameters[key] for key in self.requested_keys}
+        )
+        return True
 
     def get_programs(self):
         return self._multi
@@ -91,13 +102,7 @@ class HonCommand:
         return result
 
     def dump(self):
-        text = ""
-        example = "{"
-        for key, parameter in self._parameters.items():
-            if isinstance(parameter, HonParameterFixed) or key == "program":
-                continue
-            text += f"""{parameter.dump()}
-"""
-            example += f"\'{key}\':{parameter.default},"
-        example = example[:-1] + "}"
-        return text, example
+        editable = {key: param for key, param in self._parameters.items()
+                    if not isinstance(param, HonParameterFixed) and key != "program"}
+        text = "\n".join(param.dump() for param in editable.values())
+        return text, repr({key: param.default for key, param in editable.items()})

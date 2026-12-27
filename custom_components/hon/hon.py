@@ -1,28 +1,19 @@
 import asyncio
-import logging
-import voluptuous as vol
-import aiohttp
-import asyncio
-import secrets
-import hashlib
 import base64
+from datetime import datetime, timezone
+import hashlib
 import json
-import re
-import ast
+import logging
+import secrets
 import time
-import urllib.parse
-from urllib.parse import quote
-from datetime import datetime, timezone, timedelta
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+import aiohttp
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 _LOGGER = logging.getLogger(__name__)
-
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-
-from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import device_registry as dr
-
 
 from .const import (
     DOMAIN,
@@ -61,20 +52,47 @@ class HonConnection:
             self._refresh_token = entry.data.get(CONF_REFRESH_TOKEN, "")
             self._cognitoToken = entry.data.get(CONF_COGNITO_TOKEN, "")
 
-        self._start_time    = time.time()
+        self._start_time = time.monotonic()
+        self._renew_lock = asyncio.Lock()
+        self._retry_after = 0.0
+        self._retry_delay = 30
+        self._generation = 0
+        self._next_forced_login = 0.0
 
         self._header = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/102.0.0.0 Safari/537.36"
         }
-        self._session = aiohttp.ClientSession(headers=self._header)
+        self._session = aiohttp.ClientSession(
+            headers=self._header, timeout=aiohttp.ClientTimeout(total=20)
+        )
         self._appliances = []
+        self.pending = set()
+        self.realtime = None
 
     async def async_close(self):
+        if self.realtime is not None:
+            self.realtime.close()
         await self._session.close()
 
     @property
+    def coordinators(self):
+        return self._coordinator_dict.values()
+
+    @property
     def appliances(self):
-        return self._appliances
+        return [item for item in self._appliances if item["macAddress"] not in self.pending]
+
+    @property
+    def mobile_id(self):
+        return self._mobile_id
+
+    @property
+    def id_token(self):
+        return self._id_token
+
+    async def async_get_mqtt_signature(self):
+        data = await self._read_payload(f"{API_URL}/auth/v1/introspection", {})
+        return data.get("tokenSigned")
 
     async def async_get_existing_coordinator(self, mac):
         if mac in self._coordinator_dict:
@@ -85,15 +103,34 @@ class HonConnection:
         mac = appliance.get("macAddress", "")
         if mac in self._coordinator_dict:
             return self._coordinator_dict[mac]
-        coordinator = HonBaseCoordinator(self._hass, self, appliance)
+        coordinator = HonBaseCoordinator(self._hass, self, appliance, config_entry=self._entry)
         self._coordinator_dict[mac] = coordinator
         return coordinator
 
 
-    async def _ensure_session(self):
-        """Re-authenticate when the CIAM tokens are close to expiring (~15 min TTL)."""
-        if time.time() - self._start_time > SESSION_TIMEOUT:
-            await self.async_authorize()
+    async def _ensure_session(self, rejected_generation=None):
+        """Share a renewal between all reads that used the same expired tokens."""
+        async with self._renew_lock:
+            now = time.monotonic()
+            if rejected_generation == self._generation:
+                if now < self._next_forced_login:
+                    raise UpdateFailed("hOn returned HTTP 401 after session renewal")
+                self._start_time = float("-inf")
+            if now - self._start_time < SESSION_TIMEOUT:
+                return
+            if now >= self._retry_after:
+                if await self.async_authorize():
+                    self._generation += 1
+                    self._start_time = time.monotonic()
+                    self._retry_after = 0
+                    self._retry_delay = 30
+                    # An optional endpoint may reject even a fresh token. Avoid a
+                    # login loop while other endpoints continue to work.
+                    self._next_forced_login = self._start_time + 30
+                    return
+                self._retry_after = time.monotonic() + self._retry_delay
+                self._retry_delay = min(600, self._retry_delay * 2)
+            raise HomeAssistantError("Unable to renew the hOn connection")
 
     async def async_authorize(self):
         """Authenticate against the hOn CIAM endpoint and load the appliances.
@@ -103,6 +140,14 @@ class HonConnection:
         and reads appliances from /unified-api/v1/view/appliance-list. The old
         /commands/v1/appliance endpoint now returns an empty list.
         """
+        try:
+            return await self._login()
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+            # Login requests may contain credentials in the URL.
+            _LOGGER.warning("hOn authentication service unavailable or invalid response")
+            return False
+
+    async def _login(self):
         # PKCE (S256) verifier + challenge
         code_verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode()
         code_challenge = base64.urlsafe_b64encode(
@@ -129,34 +174,43 @@ class HonConnection:
             f"{API_URL}/ciam/token",
             json={"session_id": session_id, "code_verifier": code_verifier},
         ) as resp:
+            if resp.status != 200:
+                _LOGGER.error("hOn token request failed (HTTP %s)", resp.status)
+                return False
             try:
                 tokens = (await resp.json())["tokens"]
                 self._cognitoToken = tokens["cognito_token"]
                 self._id_token = tokens["id_token"]
                 self._refresh_token = tokens.get("refresh_token", "")
             except (KeyError, TypeError):
-                _LOGGER.error("Unable to get tokens from /ciam/token. Response: " + await resp.text())
+                _LOGGER.error("Invalid hOn token response (HTTP %s)", resp.status)
                 return False
 
         # 3) Load the appliance list from the unified-api view
         url = f"{API_URL}/unified-api/v1/view/appliance-list"
         async with self._session.post(url, headers=self._headers, json={"deviceId": "homeassistant"}) as resp:
+            if resp.status != 200:
+                _LOGGER.error("hOn appliance list failed (HTTP %s)", resp.status)
+                return False
             try:
                 json_data = await resp.json()
-                self._appliances = json_data["modules"]["applianceList"]["payload"]["appliances"]
+                appliances = json_data["modules"]["applianceList"]["payload"]["appliances"]
+                if not isinstance(appliances, list):
+                    return False
             except (KeyError, TypeError):
-                _LOGGER.error("hOn Invalid Data [" + (await resp.text())[:500] + "] after POST [" + url + "]")
+                _LOGGER.error("Invalid appliance list (HTTP %s)", resp.status)
                 return False
 
-            _LOGGER.debug(f"All appliances: {self._appliances}")
+            _LOGGER.debug("Found %d appliances", len(appliances))
 
             # Keep only appliances that expose a MAC address and a type id
             self._appliances = [
-                appliance for appliance in self._appliances
-                if "macAddress" in appliance and "applianceTypeId" in appliance
+                appliance for appliance in appliances
+                if isinstance(appliance, dict) and appliance.get("macAddress")
+                and "applianceTypeId" in appliance and appliance.get("applianceTypeName")
             ]
 
-        self._start_time = time.time()
+        self._start_time = time.monotonic()
         return True
 
 
@@ -173,33 +227,18 @@ class HonConnection:
             "series": appliance.get("series", ""),
         }
         url = f"{API_URL}/commands/v1/retrieve"
-        async with self._session.get(url, params=params, headers=self._headers) as resp:
-            if resp.status != 200:
-                _LOGGER.warning(
-                    "Command retrieve failed for %s (HTTP %s)",
-                    appliance.get("macAddress"), resp.status,
-                )
-                return {}
-            result = (await resp.json()).get("payload", {})
-            if not result:
-                # Appliance without a command set (e.g. a TV): the cloud returns
-                # an empty payload. This is expected, so stay quiet here and let
-                # the caller skip command setup.
-                return {}
-            result_code = result.pop("resultCode", None)
-            if result_code != "0":
-                _LOGGER.warning(
-                    "Command retrieve returned resultCode %s for %s",
-                    result_code, appliance.get("macAddress"),
-                )
-                return {}
-            _LOGGER.debug(f"Commands: {result}")
-            return result
+        data = await self._get_json(url, params)
+        if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+            raise UpdateFailed("Invalid command response")
+        result = data["payload"]
+        if not result:
+            return {}
+        if str(result.pop("resultCode", None)) != "0":
+            raise UpdateFailed("hOn rejected command discovery")
+        _LOGGER.debug(f"Commands: {result}")
+        return result
 
     async def async_get_context(self, device):
-
-        # Refresh the CIAM session before it expires
-        await self._ensure_session()
 
         params = {
             "macAddress": device.mac_address,
@@ -207,21 +246,33 @@ class HonConnection:
             "category": "CYCLE"
         }
         url = f"{API_URL}/commands/v1/context"
-        async with self._session.get(url, params=params, headers=self._headers) as response:
-            data = await response.json()
-            _LOGGER.debug(f"Context for mac[{device.mac_address}] type [{device.appliance_type}] {data}")
-            return data.get("payload", {})
+        return await self._read_payload(url, params)
 
     async def load_statistics(self, device):
-        params = {
-            "macAddress": device.mac_address,
-            "applianceType": device.appliance_type
-        }
-        url = f"{API_URL}/commands/v1/statistics"
-        async with self._session.get(url, params=params, headers=self._headers) as response:
-            data = await response.json()
-            _LOGGER.debug(f"Statistic for mac[{device.mac_address}] type [{device.appliance_type}] {data}")
-            return data.get("payload", {})
+        params = {"macAddress": device.mac_address, "applianceType": device.appliance_type}
+        return await self._read_payload(f"{API_URL}/commands/v1/statistics", params)
+
+    async def _get_json(self, url, params):
+        """Retry an authenticated read once, releasing the first response before login."""
+        await self._ensure_session()
+        for attempt in range(2):
+            generation = self._generation
+            async with self._session.get(url, params=params, headers=self._headers) as response:
+                if response.status == 200:
+                    try:
+                        return await response.json()
+                    except (ValueError, aiohttp.ContentTypeError) as err:
+                        raise UpdateFailed("Invalid hOn response") from err
+                if response.status != 401 or attempt:
+                    raise UpdateFailed(f"hOn returned HTTP {response.status}")
+            await self._ensure_session(rejected_generation=generation)
+
+    async def _read_payload(self, url, params):
+        data = await self._get_json(url, params)
+        payload = data.get("payload") if isinstance(data, dict) else None
+        if not isinstance(payload, dict) or str(payload.get("resultCode", "0")) != "0":
+            raise UpdateFailed("hOn returned no usable data")
+        return payload
 
     @property
     def _headers(self):
@@ -258,32 +309,40 @@ class HonConnection:
         command["parameters"] = parameters
         command["timestamp"] = timestamp
         command["transactionId"] = mac + "_" + command["timestamp"]
-        
-        _LOGGER.debug((f"Command sent (async_set): {command}"))
 
-        async with self._session.post(f"{API_URL}/commands/v1/send",headers=self._headers,json=command,) as resp:
-            try:
+        return await self._post_command(command)
+
+    async def _post_command(self, command):
+        """Never retry a command automatically, even on an ambiguous reply."""
+        generation = self._generation
+        try:
+            async with self._session.post(
+                f"{API_URL}/commands/v1/send", headers=self._headers, json=command
+            ) as resp:
+                if resp.status == 401 and generation == self._generation:
+                    self._start_time = float("-inf")
+                if resp.status != 200:
+                    raise HomeAssistantError(f"hOn command returned HTTP {resp.status}")
                 data = await resp.json()
-                _LOGGER.debug((f"Command result (async_set): {data}"))
-            except json.JSONDecodeError:
-                _LOGGER.error("hOn Invalid Data ["+ str(resp.text()) + "] after sending command ["+ str(command)+ "]")
-                return False
-            if data["payload"]["resultCode"] == "0":
-                return True
-            _LOGGER.error("hOn command has been rejected. Error message ["+ str(data) + "] sent command ["+ str(command)+ "]")
-        return False
-
+        except (ValueError, aiohttp.ClientError, TimeoutError) as err:
+            raise HomeAssistantError("Could not confirm hOn command delivery") from err
+        payload = data.get("payload") if isinstance(data, dict) else None
+        if not isinstance(payload, dict) or "resultCode" not in payload:
+            raise HomeAssistantError("Missing hOn command result")
+        if str(payload["resultCode"]) != "0":
+            raise HomeAssistantError(f"hOn rejected the command (code {payload['resultCode']})")
+        return True
 
     async def send_command(self, device, command, parameters, ancillary_parameters):
 
         await self._ensure_session()
 
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         command = {
             "macAddress": device.mac_address,
-            "timestamp": f"{now[:-3]}Z",
+            "timestamp": now,
             "commandName": command,
-            "transactionId": f"{device.mac_address}_{now[:-3]}Z",
+            "transactionId": f"{device.mac_address}_{now}",
             "applianceOptions": device.commands_options,
             "device": {
                 "mobileId": self._mobile_id,
@@ -301,7 +360,7 @@ class HonConnection:
             "parameters": parameters,
             "applianceType": device.appliance_type
         }
-        
+
         program = parameters.get("program") or ancillary_parameters.get("program")
 
         if command["commandName"] == "startProgram" and program:
@@ -309,30 +368,20 @@ class HonConnection:
                 command["programName"] = (
                     f"PROGRAMS.WM_WD.{program.upper()}"
                 )
-            
-        _LOGGER.debug((f"Command sent (send_command): {command}"))
 
-        url = f"{API_URL}/commands/v1/send"
-        async with self._session.post(url, headers=self._headers, json=command) as resp:
-            try:
-                data = await resp.json()
-                _LOGGER.debug((f"Command result (send_command): {data}"))
-            except json.JSONDecodeError:
-                _LOGGER.error("hOn Invalid Data ["+ str(resp.text()) + "] after sending command ["+ str(command)+ "]")
-                return False
-            if data["payload"]["resultCode"] == "0":
-                return True
-            _LOGGER.error("hOn command has been rejected. Error message ["+ str(data) + "] sent data ["+ str(command)+ "]")
-        return False
+        return await self._post_command(command)
 
-    def get_device(self, hass, device_id):
-        mac = get_hOn_mac(device_id, hass)
-        if mac in self._coordinator_dict:
-            return self._coordinator_dict[mac].device
-        _LOGGER.error(f"Unable to find the device with ID: {device_id} and mac: {mac}")
+    def device_for_mac(self, mac):
+        coordinator = self._coordinator_dict.get(mac)
+        if coordinator and mac not in self.pending:
+            return coordinator.device
         return None
 
+
 def get_hOn_mac(device_id, hass):
-    device_registry = dr.async_get(hass)
-    device = device_registry.async_get(device_id)
-    return next(iter(device.identifiers))[1]
+    device = dr.async_get(hass).async_get(device_id)
+    identifiers = device.identifiers if device else ()
+    matches = {item[1] for item in identifiers if len(item) >= 2 and item[0] == DOMAIN}
+    if len(matches) != 1:
+        raise ServiceValidationError("Select a valid hOn appliance")
+    return matches.pop()

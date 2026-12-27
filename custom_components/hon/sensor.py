@@ -9,7 +9,9 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
 )
 
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.const import (
+    EntityCategory,
     UnitOfTime,
     UnitOfEnergy,
     UnitOfPower,
@@ -26,9 +28,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, APPLIANCE_TYPE
+from .cycles import LAUNDRY
+from .diagnostics import connection_state, listener_state
 from .base import HonBaseCoordinator, HonBaseSensorEntity
 
-divider = 1.0
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,21 +45,13 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
         coordinator = await hon.async_get_coordinator(appliance)
         device = coordinator.device
 
-        # DEBUG: Tüm verileri logla
-        _LOGGER.debug(f"=== Checking device: {device.name} ===")
-        _LOGGER.debug(f"Device type: {device._type_name}")
-        _LOGGER.debug(f"All attributes keys: {list(device.attributes.keys())}")
-        
-        if 'commandHistory' in device.attributes:
-            _LOGGER.debug(f"Command History content: {device.attributes['commandHistory']}")
-        
-        # Program name sensörünü her cihaz için ekle (debug için)
-        programName = device.getProgramName()
-        _LOGGER.debug(f"getProgramName() result: {programName}")
-        
-        # Program name sensörünü ekle (değer None olsa bile)
-        appliances.extend([HonBaseProgramName(hass, coordinator, entry, appliance)])
-        _LOGGER.debug(f"Program name sensor added for {device.name}")
+        appliances.append(HonBaseProgramName(hass, coordinator, entry, appliance))
+        if device.appliance_type in LAUNDRY:
+            appliances.append(HonLaundrySummary(coordinator, hon))
+        for key, name in (("connection", "Connection"), ("last_success", "Last successful update"),
+                          ("response_ms", "Cloud response time"), ("mqtt", "MQTT status")):
+            if key != "mqtt" or device.appliance_type in LAUNDRY:
+                appliances.append(HonDiagnosticSensor(coordinator, hon, key, name))
 
         if device.has("machMode"):
             appliances.extend([HonBaseMode(hass, coordinator, entry, appliance)])
@@ -99,30 +94,30 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
             appliances.extend([HonBaseEnd(hass, coordinator, entry, appliance)])
             appliances.extend([HonBaseRemainingTime(hass, coordinator, entry, appliance)])
 
-        if device.has("humidity") and device.getInt("humidity") > 0:
+        if (device.getInt("humidity") or 0) > 0:
             appliances.extend([HonBaseHumidity(hass, coordinator, entry, appliance, "", "")])
-        if device.has("humidityZ1") and device.getInt("humidityZ1") > 0:
+        if (device.getInt("humidityZ1") or 0) > 0:
             appliances.extend([HonBaseHumidity(hass, coordinator, entry, appliance, "Z1", "zone 1")])
-        if device.has("humidityZ2") and device.getInt("humidityZ2") > 0:
+        if (device.getInt("humidityZ2") or 0) > 0:
             appliances.extend([HonBaseHumidity(hass, coordinator, entry, appliance, "Z2", "zone 2")])
-        if device.has("humidityIndoor") and device.getFloat("humidityIndoor") > 0.0:
+        if (device.getFloat("humidityIndoor") or 0) > 0:
             appliances.extend([HonBaseHumidity(hass, coordinator, entry, appliance, "Indoor", "indoor")])
-        if device.has("humidityOutdoor") and device.getFloat("humidityOutdoor") > 0.0:
+        if (device.getFloat("humidityOutdoor") or 0) > 0:
             appliances.extend([HonBaseHumidity(hass, coordinator, entry, appliance, "Outdoor", "outdoor")])
-        if device.has("humidityEnv") and device.getInt("humidityEnv") > 0:
+        if (device.getInt("humidityEnv") or 0) > 0:
             appliances.extend([HonBaseHumidity(hass, coordinator, entry, appliance, "Env", "environment")])
 
-        if device.has("pm2p5ValueIndoor") and device.getFloat("pm2p5ValueIndoor") > 0:
+        if (device.getFloat("pm2p5ValueIndoor") or 0) > 0:
             appliances.extend([HonBaseIndoorPM2p5(hass, coordinator, entry, appliance)])
-        if device.has("pm10ValueIndoor") and device.getFloat("pm10ValueIndoor") > 0:
+        if (device.getFloat("pm10ValueIndoor") or 0) > 0:
             appliances.extend([HonBaseIndoorPM10(hass, coordinator, entry, appliance)])
 
-        if device.has("vocValueIndoor") and device.getFloat("vocValueIndoor") > 0:
+        if (device.getFloat("vocValueIndoor") or 0) > 0:
             appliances.extend([HonBaseIndoorVOC(hass, coordinator, entry, appliance)])
 
         if device.has("coLevel"):
             appliances.extend([HonBaseCOlevel(hass, coordinator, entry, appliance)])
-        if device.has("airQuality") and device.getFloat("airQuality") > 0:
+        if (device.getFloat("airQuality") or 0) > 0:
             appliances.extend([HonBaseAIRquality(hass, coordinator, entry, appliance)])
         if device.has("mainFilterStatus"):
             appliances.extend([HonBaseMainFilter(hass, coordinator, entry, appliance)])
@@ -140,7 +135,7 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
 
         if device.has("totalWaterUsed") and device.has("totalWashCycle"):
             appliances.extend([HonBaseMeanWaterConsumption(hass, coordinator, entry, appliance)])
-        if device.has("totalElectricityUsed") and device.getFloat("totalElectricityUsed") > 0:
+        if (device.getFloat("totalElectricityUsed") or 0) > 0:
             appliances.extend([HonBaseTotalElectricityUsed(hass, coordinator, entry, appliance)])
         if device.has("totalWashCycle"):
             appliances.extend([HonBaseTotalWashCycle(hass, coordinator, entry, appliance)])
@@ -249,10 +244,99 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
                 appliances.extend([HonHobZoneCompositeTimer(hass, coordinator, entry, appliance, i, f"Zone {i} Timer")])
 
 
-        await coordinator.async_request_refresh()
 
     async_add_entities(appliances)
 
+
+
+class HonDiagnosticSensor(CoordinatorEntity, SensorEntity):
+    """Keep health information readable during a failed refresh."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator, hon, key, name):
+        super().__init__(coordinator)
+        self._hon = hon
+        self._key = key
+        self._attr_device_info = coordinator.device.device_info
+        self._attr_unique_id = f"{coordinator.device.mac_address}_hon_{key}"
+        self._attr_name = name
+        if key == "last_success":
+            self._attr_device_class = SensorDeviceClass.TIMESTAMP
+        if key == "response_ms":
+            self._attr_native_unit_of_measurement = UnitOfTime.MILLISECONDS
+            self._attr_device_class = SensorDeviceClass.DURATION
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        if self._key == "connection":
+            return connection_state(self.coordinator)
+        if self._key == "mqtt":
+            return listener_state(self._hon, self.coordinator.device)
+        return getattr(self.coordinator, self._key)
+
+    @property
+    def extra_state_attributes(self):
+        if self._key == "mqtt" and self._hon.realtime is not None:
+            return self._hon.realtime.diagnostics(self.coordinator.device.mac_address)
+        return None
+
+
+class HonLaundrySummary(CoordinatorEntity, SensorEntity):
+    """A dashboard-friendly view of the current and recent cycles."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Laundry summary"
+    _unrecorded_attributes = frozenset({"history", "faults"})
+    _modes = {"0": "Disconnected", "1": "Ready", "2": "Running", "3": "Paused",
+              "4": "Scheduled", "5": "Scheduled", "6": "Error", "7": "Finished", "9": "Ending"}
+
+    def __init__(self, coordinator, hon):
+        super().__init__(coordinator)
+        self._hon = hon
+        device = coordinator.device
+        self._attr_device_info = device.device_info
+        self._attr_unique_id = f"{device.mac_address}_hon_laundry_summary"
+        self._attr_icon = "mdi:tumble-dryer" if device.appliance_type == "TD" else "mdi:washing-machine"
+
+    @property
+    def available(self):
+        # Keep the stored history visible during outages.
+        return True
+
+    @property
+    def native_value(self):
+        status = connection_state(self.coordinator)
+        if status != "online":
+            return status.capitalize()
+        return self._modes.get(str(self.coordinator.device.get("machMode")))
+
+    @property
+    def extra_state_attributes(self):
+        device = self.coordinator.device
+        tracker = self.coordinator.cycle_tracker
+        record = tracker.record(device) if tracker else {}
+        active = self.native_value in ("Running", "Paused", "Ending")
+        remaining = device.getInt("remainingTimeMM") if active else None
+        duration = device.getInt("prTime")
+        progress = None
+        if remaining is not None and duration and 0 <= remaining <= duration:
+            progress = round(100 * (duration - remaining) / duration)
+        return {
+            "hon_laundry": True, "connection": connection_state(self.coordinator),
+            "mqtt": listener_state(self._hon, device),
+            "programme": record.get("label") or record.get("program"),
+            "started": record.get("started"), "remaining_minutes": remaining,
+            "progress": progress, "door_open": device.get_bool("doorStatus"),
+            "reminder_due": (record.get("reminder") or {}).get("due"),
+            "history": record.get("history", []), "faults": record.get("faults", []),
+            "poll_seconds": int(self.coordinator.update_interval.total_seconds()),
+        }
 
 
 class HonBaseMode(HonBaseSensorEntity):
@@ -290,7 +374,7 @@ class HonBaseMode(HonBaseSensorEntity):
 
     def coordinator_update(self):
         mode = self._device.get("machMode")
-        self._attr_native_value = f"{mode}"
+        self._attr_native_value = str(mode) if mode is not None else None
 
 
 class HonBaseProgramName(HonBaseSensorEntity):
@@ -324,6 +408,9 @@ class HonBaseTemperature(HonBaseSensorEntity):
         self._attr_device_class = SensorDeviceClass.TEMPERATURE
         self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
+
 
 class HonBaseHumidity(HonBaseSensorEntity):
     def __init__(self, hass, coordinator, entry, appliance, zone = "Z1", zone_name = "Zone 1") -> None:
@@ -334,12 +421,23 @@ class HonBaseHumidity(HonBaseSensorEntity):
         self._attr_native_unit_of_measurement = PERCENTAGE
         self._attr_icon = "mdi:water-percent"
 
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
 
 
 class HonBaseInt(HonBaseSensorEntity):
     def __init__(self, hass, coordinator, entry, appliance, key, name) -> None:
         super().__init__(coordinator, appliance, key, name)
-        #self._attr_icon         = "mdi:washing-machine"
+
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getInt(self._key)
+
+
+def _laundry_idle(type_id, device):
+    mode = str(device.get("machMode"))
+    if type_id == APPLIANCE_TYPE.WASHING_MACHINE:
+        return mode in ("1", "6", "7")
+    return type_id == APPLIANCE_TYPE.TUMBLE_DRYER and mode in ("1", "7")
 
 
 class HonBaseRemainingTime(HonBaseSensorEntity):
@@ -361,12 +459,15 @@ class HonBaseRemainingTime(HonBaseSensorEntity):
         if self._device.has("machMode"):
             mach_mode = self._device.getInt("machMode")
 
-        # Logic from WASHING_MACHINE implementation
-        if( self._type_id == APPLIANCE_TYPE.WASHING_MACHINE ):
-            if mach_mode in (1,6):
-                self._attr_native_value = 0
-            else:
-                self._attr_native_value = remainingTime
+        if _laundry_idle(self._type_id, self._device):
+            self._attr_native_value = 0
+            return
+
+        if remainingTime is None or delay is None:
+            self._attr_native_value = None
+            return
+        if self._type_id == APPLIANCE_TYPE.WASHING_MACHINE:
+            self._attr_native_value = remainingTime
 
         # Logic from WASH_DRYER implementation
         elif( self._type_id == APPLIANCE_TYPE.WASH_DRYER ):
@@ -388,6 +489,9 @@ class HonBaseIndoorPM2p5(HonBaseSensorEntity):
         self._attr_native_unit_of_measurement = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
         self._attr_icon = "mdi:blur"
 
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
+
 
 class HonBaseIndoorPM10(HonBaseSensorEntity):
     def __init__(self, hass, coordinator, entry, appliance) -> None:
@@ -397,6 +501,9 @@ class HonBaseIndoorPM10(HonBaseSensorEntity):
         self._attr_state_class = SensorStateClass.MEASUREMENT
         self._attr_native_unit_of_measurement = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
         self._attr_icon = "mdi:blur"
+
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
 
 
 class HonBaseIndoorVOC(HonBaseSensorEntity):
@@ -408,7 +515,7 @@ class HonBaseIndoorVOC(HonBaseSensorEntity):
 
     def coordinator_update(self):
         voc = self._device.get("vocValueIndoor")
-        self._attr_native_value = f"{voc}"
+        self._attr_native_value = str(voc) if voc is not None else None
 
 
 class HonBaseCOlevel(HonBaseSensorEntity):
@@ -420,6 +527,9 @@ class HonBaseCOlevel(HonBaseSensorEntity):
         self._attr_native_unit_of_measurement = UnitOfRatio.PARTS_PER_MILLION
         self._attr_icon = "mdi:molecule-co2"
 
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
+
 
 class HonBaseAIRquality(HonBaseSensorEntity):
     def __init__(self, hass, coordinator, entry, appliance) -> None:
@@ -428,6 +538,9 @@ class HonBaseAIRquality(HonBaseSensorEntity):
         self._attr_device_class = SensorDeviceClass.AQI
         self._attr_state_class = SensorStateClass.MEASUREMENT
         self._attr_icon = "mdi:air-filter"
+
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
 
 
 class HonBasePreFilter(HonBaseSensorEntity):
@@ -441,8 +554,7 @@ class HonBasePreFilter(HonBaseSensorEntity):
     def coordinator_update(self):
         lifeperc = 100
         lifepercvaluee = self._device.getFloat("preFilterStatus")
-        lifepercfinale = lifeperc - float(lifepercvaluee)
-        self._attr_native_value = float(lifepercfinale)
+        self._attr_native_value = lifeperc - lifepercvaluee if lifepercvaluee is not None else None
 
 
 class HonBaseMainFilter(HonBaseSensorEntity):
@@ -456,8 +568,7 @@ class HonBaseMainFilter(HonBaseSensorEntity):
     def coordinator_update(self):
         lifeperc = 100
         lifepercvaluee = self._device.getFloat("mainFilterStatus")
-        lifepercfinale = lifeperc - float(lifepercvaluee)
-        self._attr_native_value = float(lifepercfinale)
+        self._attr_native_value = lifeperc - lifepercvaluee if lifepercvaluee is not None else None
 
 
 class HonBaseProgram(HonBaseSensorEntity):
@@ -477,7 +588,7 @@ class HonBaseProgram(HonBaseSensorEntity):
 
     def coordinator_update(self):
         program = self._device.get("prCode")
-        self._attr_native_value = f"{program}"
+        self._attr_native_value = str(program) if program is not None else None
 
 
 class HonBaseProgramPhase(HonBaseSensorEntity):
@@ -505,6 +616,9 @@ class HonBaseProgramDuration(HonBaseSensorEntity):
         self._attr_device_class = SensorDeviceClass.DURATION
         self._attr_icon = "mdi:timelapse"
 
+    def coordinator_update(self):
+        self._attr_native_value = self._device.getFloat(self._key)
+
 
 class HonBaseDryLevel(HonBaseSensorEntity):
     def __init__(self, hass, coordinator, entry, appliance) -> None:
@@ -515,7 +629,7 @@ class HonBaseDryLevel(HonBaseSensorEntity):
 
     def coordinator_update(self):
         drylevel = self._device.get("dryLevel")
-        self._attr_native_value = f"{drylevel}"
+        self._attr_native_value = str(drylevel) if drylevel is not None else None
 
 
 class HonBaseRawLevel(HonBaseSensorEntity):
@@ -525,7 +639,8 @@ class HonBaseRawLevel(HonBaseSensorEntity):
         self._attr_icon = icon
 
     def coordinator_update(self):
-        self._attr_native_value = f"{self._device.get(self._key)}"
+        value = self._device.get(self._key)
+        self._attr_native_value = str(value) if value is not None else None
 
 
 class HonBaseStart(HonBaseSensorEntity):
@@ -537,12 +652,20 @@ class HonBaseStart(HonBaseSensorEntity):
 
     def coordinator_update(self):
 
+        mode = str(self._device.get("machMode"))
+        tracker = self._coordinator.cycle_tracker
+        if self._device.appliance_type in LAUNDRY and tracker and mode in ("2", "3", "9"):
+            started = tracker.record(self._device).get("started")
+            self._attr_native_value = datetime.fromtimestamp(started, timezone.utc) if isinstance(
+                started, (int, float)) else None
+            return
+
         if(not hasattr(self, "_on")):
             self._on = False
 
         previous = self._on
         if self._device.has("onOffStatus"):
-            self._on = self._device.get("onOffStatus") == "1"
+            self._on = self._device.get_bool("onOffStatus") is True
         else:
             self._on = self._device.get("attributes.lastConnEvent.category") == "CONNECTED"
 
@@ -550,16 +673,23 @@ class HonBaseStart(HonBaseSensorEntity):
         if self._device.has("delayTime"):
             delay = self._device.getInt("delayTime")
 
+        if delay is None or _laundry_idle(self._type_id, self._device):
+            self._on = False
+            self._attr_native_value = None
+            return
         if delay == 0:
             if self._on is True and previous is False:
-                self._attr_native_value = datetime.now(timezone.utc).replace(second=0)
+                self._attr_native_value = datetime.now(timezone.utc).replace(second=0, microsecond=0)
             elif self._on is False:
                 self._attr_native_value = None
 
         else:
-            self._attr_native_value = datetime.now(timezone.utc).replace(
-                second=0
-            ) + timedelta(minutes=delay)
+            try:
+                self._attr_native_value = datetime.now(timezone.utc).replace(
+                    second=0, microsecond=0
+                ) + timedelta(minutes=delay)
+            except OverflowError:
+                self._attr_native_value = None
 
 
 
@@ -572,11 +702,15 @@ class HonBaseEnd(HonBaseSensorEntity):
 
     def coordinator_update(self):
 
+        if self._device.appliance_type in LAUNDRY and str(self._device.get("machMode")) == "3":
+            self._attr_native_value = None
+            return
+
         if(not hasattr(self, "_on")):
             self._on = False
             
         if self._device.has("onOffStatus"):
-            self._on = self._device.get("onOffStatus") == "1"
+            self._on = self._device.get_bool("onOffStatus") is True
         else:
             self._on = self._device.get("attributes.lastConnEvent.category") == "CONNECTED"
 
@@ -586,7 +720,7 @@ class HonBaseEnd(HonBaseSensorEntity):
             delay = self._device.getInt("delayTime")
         remaining = self._device.getInt("remainingTimeMM")
 
-        if remaining == 0:
+        if not remaining or delay is None or _laundry_idle(self._type_id, self._device):
             self._attr_native_value = None
             return
         if self._on is False:
@@ -594,7 +728,12 @@ class HonBaseEnd(HonBaseSensorEntity):
             return
 
         self._attr_available = True
-        self._attr_native_value = datetime.now(timezone.utc).replace(second=0) + timedelta(minutes=delay + remaining)
+        try:
+            self._attr_native_value = datetime.now(timezone.utc).replace(
+                second=0, microsecond=0
+            ) + timedelta(minutes=delay + remaining)
+        except OverflowError:
+            self._attr_native_value = None
 
 
 ##############################################################################
@@ -610,10 +749,12 @@ class HonBaseMeanWaterConsumption(HonBaseSensorEntity):
         #TODO: keys totalWashCycle, totalWaterUsed must be in the list
 
     def coordinator_update(self):
-        if self._device.getInt("totalWashCycle")-1 <= 0:
-            self._attr_native_value = None
-        else:
-            self._attr_native_value = round((self._device.getFloat("totalWaterUsed") ) /(self._device.getFloat("totalWashCycle")-1),2)
+        count = self._device.getInt("totalWashCycle")
+        litres = self._device.getFloat("totalWaterUsed")
+        self._attr_native_value = (
+            round(litres / (count - 1), 2)
+            if litres is not None and count is not None and count > 1 else None
+        )
 
 
 class HonBaseTotalElectricityUsed(HonBaseSensorEntity):
@@ -637,7 +778,8 @@ class HonBaseTotalWashCycle(HonBaseSensorEntity):
         self._attr_icon = "mdi:counter"
 
     def coordinator_update(self):
-        self._attr_native_value = self._device.getInt("totalWashCycle")-1
+        count = self._device.getInt("totalWashCycle")
+        self._attr_native_value = max(0, count - 1) if count is not None else None
 
 
 class HonBaseTotalWaterUsed(HonBaseSensorEntity):
@@ -650,7 +792,7 @@ class HonBaseTotalWaterUsed(HonBaseSensorEntity):
         self._attr_icon = "mdi:water-pump"
 
     def coordinator_update(self):
-        self._attr_native_value = self._device.getFloat("totalWaterUsed") / divider
+        self._attr_native_value = self._device.getFloat("totalWaterUsed")
 
 
 class HonBaseWeight(HonBaseSensorEntity):
@@ -676,7 +818,7 @@ class HonBaseCurrentWaterUsed(HonBaseSensorEntity):
 
     def coordinator_update(self):
         #self._attr_native_value = self._device.get("currentWaterUsed")
-        self._attr_native_value = self._device.getFloat("currentWaterUsed") / divider
+        self._attr_native_value = self._device.getFloat("currentWaterUsed")
 
 
 class HonBaseError(HonBaseSensorEntity):
@@ -691,7 +833,7 @@ class HonBaseError(HonBaseSensorEntity):
 
     def coordinator_update(self):
         error = self._device.get(self._key)
-        self._attr_native_value = f"{error}"
+        self._attr_native_value = str(error) if error is not None else None
 
 
 class HonBaseCurrentElectricityUsed(HonBaseSensorEntity):
@@ -708,7 +850,7 @@ class HonBaseCurrentElectricityUsed(HonBaseSensorEntity):
 
     def coordinator_update(self):
         #self._attr_native_value = self._device.get("currentElectricityUsed")
-        self._attr_native_value = self._device.getFloat("currentElectricityUsed") / divider
+        self._attr_native_value = self._device.getFloat("currentElectricityUsed")
 
 
 class HonBaseSpinSpeed(HonBaseSensorEntity):
@@ -747,7 +889,7 @@ class HonBaseDisplayedApp(HonBaseSensorEntity):
 
     def coordinator_update(self):
         app = self._device.get("displayedApp")
-        self._attr_native_value = f"{app}"
+        self._attr_native_value = str(app) if app is not None else None
 
 
 class HonBaseProgramsCounter(HonBaseSensorEntity):
@@ -758,9 +900,7 @@ class HonBaseProgramsCounter(HonBaseSensorEntity):
         self._attr_icon = "mdi:counter"
 
     def coordinator_update(self):
-        value = self._device.get("statistics.programsCounter")
-        if value is not None:
-            self._attr_native_value = int(value)
+        self._attr_native_value = self._device.getInt("statistics.programsCounter")
 
 
 class HonBaseTemperatureCounter(HonBaseSensorEntity):
@@ -771,10 +911,7 @@ class HonBaseTemperatureCounter(HonBaseSensorEntity):
         self._attr_icon = "mdi:counter"
 
     def coordinator_update(self):
-        try:
-            self._attr_native_value = int(self._device.get(self._key))
-        except (TypeError, ValueError):
-            self._attr_native_value = None
+        self._attr_native_value = self._device.getInt(self._key)
 
 
 class HonBaseCurrentWashCycle(HonBaseSensorEntity):
@@ -884,7 +1021,7 @@ class HonHobZoneCompositeTimer(HonBaseSensorEntity):
         minutes = self._device.getInt(f"remainingTimeMMZ{self._zone_number}")
         
         # Adds hours and minutes (HH * 60 + MM)
-        self._attr_native_value = (hours * 60) + minutes
+        self._attr_native_value = None if hours is None or minutes is None else hours * 60 + minutes
 
 
 class HonBaseWaterLevel(HonBaseSensorEntity):

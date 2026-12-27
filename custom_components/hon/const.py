@@ -15,6 +15,9 @@ from homeassistant.components.climate.const import (
 )
 
 DOMAIN = "hon"
+CONF_REALTIME = "realtime_laundry"
+CONF_ADAPTIVE = "adaptive_laundry"
+CONF_REMINDERS = "unload_reminders"
 
 
 CONF_ID_TOKEN = "token"

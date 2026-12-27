@@ -18,11 +18,23 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
     for appliance in hon.appliances:
 
         coordinator = await hon.async_get_coordinator(appliance)
-        device = coordinator.device
-        appliances.extend([HonBaseButtonEntity(coordinator, appliance)])
-        if( "settings" in device.commands ):
-            appliances.extend([HonBaseSettingsButtonEntity(coordinator, appliance)])
+        def add_controls(coord=coordinator, item=appliance):
+            async_add_entities(_controls(hass, coord, entry, item))
+
+        coordinator.device.on_commands_ready(add_controls)
+        appliances.extend(_controls(hass, coordinator, entry, appliance))
     async_add_entities(appliances)
+
+
+def _controls(hass, coordinator, entry, appliance):
+    appliances = []
+    device = coordinator.device
+    if "startProgram" in device.commands and device.commands["startProgram"].get_programs():
+        appliances.append(HonBaseButtonEntity(coordinator, appliance))
+    if( "settings" in device.commands ):
+        appliances.extend([HonBaseSettingsButtonEntity(coordinator, appliance)])
+    return appliances
+
 
 
 
@@ -49,9 +61,7 @@ class HonBaseButtonEntity(CoordinatorEntity, ButtonEntity):
         if entry:
             device_id = entry.device_id
 
-        for program in programs.keys():
-            command.set_program(program)
-            command = self._device.commands.get("startProgram")
+        for program, command in programs.items():
             alert_text, example = command.dump()
 
             text = f"""#### Parameters:

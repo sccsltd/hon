@@ -5,7 +5,7 @@ from typing import Any
 
 from .const import DOMAIN
 from .device import HonDevice, STICKY_PARAMETERS
-from .parameter import HonParameter, HonParameterFixed, HonParameterEnum, HonParameterRange, HonParameterProgram
+from .parameter import HonParameterRange
 from .base import HonBaseCoordinator, HonBaseSwitchEntity
 
 
@@ -36,135 +36,134 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
     appliances = []
     for appliance in hon.appliances:
         coordinator = await hon.async_get_coordinator(appliance)
-        device = coordinator.device
+        def add_controls(coord=coordinator, item=appliance):
+            async_add_entities(_controls(hass, coord, entry, item))
 
-        if (("settings" in device.commands) 
-            and (device.get("silentSleepStatus", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="silentSleepStatus",
-                name="Sleep Mode",
-                icon="mdi:bed",
-                translation_key="sleep_mode",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-        if (("settings" in device.commands) 
-            and (device.get("screenDisplayStatus", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="screenDisplayStatus",
-                name="Screen Display",
-                icon="mdi:monitor-small",
-                translation_key="screen_display_status",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-
-        if (("settings" in device.commands) 
-            and (device.get("muteStatus", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="muteStatus",
-                name="Silent Mode",
-                icon="mdi:volume-off",
-                translation_key="silent_mode",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-
-        if (("settings" in device.commands) 
-            and (device.get("echoStatus", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="echoStatus",
-                name="Echo",
-                icon="mdi:account-voice",
-                translation_key="echo_status"
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description, True)])
-            await coordinator.async_request_refresh()
-
-
-        if (("settings" in device.commands) 
-            and (device.get("rapidMode", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="rapidMode",
-                name="Rapid Mode",
-                icon="mdi:car-turbocharger",
-                translation_key="rapid_mode",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-
-        if (("settings" in device.commands) 
-            and (device.get("10degreeHeatingStatus", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="10degreeHeatingStatus",
-                name="10° Heating",
-                icon="mdi:heat-wave",
-                translation_key="10_degree_heating",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-
-        if (("settings" in device.commands) 
-            and (device.get("ecoMode", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="ecoMode",
-                name="Eco Mode",
-                icon="mdi:sprout",
-                translation_key="eco_mode",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-        if (("settings" in device.commands) 
-            and (device.get("ecoMode", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="turboMode",
-                name="Turbo Mode",
-                icon="mdi:rocket-launch",
-                translation_key="turbo_mode",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-        if (("settings" in device.commands) 
-            and (device.get("healthMode", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="healthMode",
-                name="Health Mode",
-                icon="mdi:heart",
-                translation_key="health_mode",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-        if (("settings" in device.commands)
-            and (device.get("lightStatus", "N/A") != "N/A")):
-
-            description = HonSwitchEntityDescription(
-                key="lightStatus",
-                name="Light",
-                icon="mdi:lightbulb",
-                translation_key="light_status",
-            )
-            appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
-            await coordinator.async_request_refresh()
-
-
+        coordinator.device.on_commands_ready(add_controls)
+        appliances.extend(_controls(hass, coordinator, entry, appliance))
     async_add_entities(appliances)
+
+
+def _controls(hass, coordinator, entry, appliance):
+    appliances = []
+    device = coordinator.device
+
+    if (("settings" in device.commands)
+        and (device.get("silentSleepStatus", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="silentSleepStatus",
+            name="Sleep Mode",
+            icon="mdi:bed",
+            translation_key="sleep_mode",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+    if (("settings" in device.commands)
+        and (device.get("screenDisplayStatus", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="screenDisplayStatus",
+            name="Screen Display",
+            icon="mdi:monitor-small",
+            translation_key="screen_display_status",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+
+    if (("settings" in device.commands)
+        and (device.get("muteStatus", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="muteStatus",
+            name="Silent Mode",
+            icon="mdi:volume-off",
+            translation_key="silent_mode",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+
+    if (("settings" in device.commands)
+        and (device.get("echoStatus", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="echoStatus",
+            name="Echo",
+            icon="mdi:account-voice",
+            translation_key="echo_status"
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description, True)])
+
+
+    if (("settings" in device.commands)
+        and (device.get("rapidMode", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="rapidMode",
+            name="Rapid Mode",
+            icon="mdi:car-turbocharger",
+            translation_key="rapid_mode",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+
+    if (("settings" in device.commands)
+        and (device.get("10degreeHeatingStatus", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="10degreeHeatingStatus",
+            name="10° Heating",
+            icon="mdi:heat-wave",
+            translation_key="10_degree_heating",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+
+    if (("settings" in device.commands)
+        and (device.get("ecoMode", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="ecoMode",
+            name="Eco Mode",
+            icon="mdi:sprout",
+            translation_key="eco_mode",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+    if (("settings" in device.commands)
+        and (device.get("turboMode", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="turboMode",
+            name="Turbo Mode",
+            icon="mdi:rocket-launch",
+            translation_key="turbo_mode",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+    if (("settings" in device.commands)
+        and (device.get("healthMode", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="healthMode",
+            name="Health Mode",
+            icon="mdi:heart",
+            translation_key="health_mode",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+
+    if (("settings" in device.commands)
+        and (device.get("lightStatus", "N/A") != "N/A")):
+
+        description = HonSwitchEntityDescription(
+            key="lightStatus",
+            name="Light",
+            icon="mdi:lightbulb",
+            translation_key="light_status",
+        )
+        appliances.extend([HonSwitchEntity(hass, coordinator, entry, appliance, description)])
+    return appliances
+
 
 
 
@@ -206,77 +205,39 @@ class HonSwitchEntity(HonBaseSwitchEntity, RestoreEntity):
     @property
     def is_on(self) -> bool | None:
         """Return True if entity is on."""
-        if( self.invert == True ):
-            return self._device.get(self.entity_description.key, "1") == "0"
-        return self._device.get(self.entity_description.key, "0") == "1"
+        state = self._device.get_bool(self.entity_description.key)
+        return not state if self.invert and state is not None else state
+
+    async def _set_state(self, turn_on):
+        key = self.entity_description.key
+        value = self._target_value(turn_on)
+        setting = self._setting()
+        if setting is None or key == "lightStatus":
+            await self.coordinator.async_set({key: value})
+        else:
+            if isinstance(setting, HonParameterRange):
+                value = str(setting.max if value == "1" else setting.min)
+            await self._device.settings_command({key: value}).send()
+        self._device.set(key, value)
+        self.async_write_ha_state()
+        self.coordinator.async_set_updated_data(self._device.attributes)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        if self.entity_description.key == "lightStatus":
-            value = self._target_value(True)
-            await self.coordinator.async_set({"lightStatus": value})
-            self._device.set("lightStatus", value)
-            self.async_write_ha_state()
-            self.coordinator.async_set_updated_data({})
-            return
-
-        setting = self._setting()
-        if setting is not None:
-            if type(setting) == HonParameter:
-                return
-            if self.invert:
-                setting.value = setting.min if isinstance(setting, HonParameterRange) else 0
-            else:
-                setting.value = setting.max if isinstance(setting, HonParameterRange) else 1
-            await self._device.commands["settings"].send()
-            value = str(setting.value)
-        else:
-            value = self._target_value(True)
-            await self.coordinator.async_set({self.entity_description.key: value})
-
-        self._device.set(self.entity_description.key, value)
-        self.async_write_ha_state()
-        self.coordinator.async_set_updated_data({})
+        await self._set_state(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        if self.entity_description.key == "lightStatus":
-            value = self._target_value(False)
-            await self.coordinator.async_set({"lightStatus": value})
-            self._device.set("lightStatus", value)
-            self.async_write_ha_state()
-            self.coordinator.async_set_updated_data({})
-            return
-
-        setting = self._setting()
-        if setting is not None:
-            if type(setting) == HonParameter:
-                return
-            if self.invert:
-                setting.value = setting.max if isinstance(setting, HonParameterRange) else 1
-            else:
-                setting.value = setting.min if isinstance(setting, HonParameterRange) else 0
-            await self._device.commands["settings"].send()
-            value = str(setting.value)
-        else:
-            value = self._target_value(False)
-            await self.coordinator.async_set({self.entity_description.key: value})
-
-        self._device.set(self.entity_description.key, value)
-        self.async_write_ha_state()
-        self.coordinator.async_set_updated_data({})
+        await self._set_state(False)
 
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
-        if not super().available:
-            _LOGGER.warning("HonSwitchEntity not available: super() is not")
+        if not super().available or self.coordinator.data is False:
             return False
-        if not self._device.get("remoteCtrValid", "1") == "1":
-            _LOGGER.warning("HonSwitchEntity not available: remoteCtrValid==1")
+        if self._device.has("remoteCtrValid") and self._device.get_bool("remoteCtrValid") is not True:
             return False
         if self._device.get("attributes.lastConnEvent.category") == "DISCONNECTED":
-            _LOGGER.warning("HonSwitchEntity not available: DISCONNECTED")
             return False
-        
+
         setting = self._setting()
 
         if setting is None:

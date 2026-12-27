@@ -1,5 +1,6 @@
 #All credits to https://github.com/Andre0512/pyhOn
 
+from decimal import Decimal, InvalidOperation
 import logging
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,18 +54,18 @@ class HonParameterFixed(HonParameter):
 class HonParameterRange(HonParameter):
     def __init__(self, key, attributes):
         super().__init__(key, attributes)
-        try:
-            self._min = int(attributes.get("minimumValue", 0))
-            self._max = int(attributes.get("maximumValue", self._min))
-            self._step = int(attributes.get("incrementValue", 1)) or 1
-            self._default = int(attributes.get("defaultValue", self._min))
-        except (TypeError, ValueError):
-            self._min = float(attributes["minimumValue"].replace(",","."))
-            self._max = float(attributes["maximumValue"].replace(",","."))
-            self._step = float(attributes["incrementValue"].replace(",","."))
-            self._default = float(attributes.get("defaultValue", self._min).replace(",","."))
+        def numeric(value):
+            number = str(value).replace(",", ".")
+            try:
+                return int(number)
+            except ValueError:
+                return float(number)
+
+        self._min = numeric(attributes.get("minimumValue", 0))
+        self._max = numeric(attributes.get("maximumValue", self._min))
+        self._step = numeric(attributes.get("incrementValue", 1)) or 1
+        self._default = numeric(attributes.get("defaultValue", self._min))
         self._value = self._default
-        #_LOGGER.error(f"Param {key} min {self._min} | max {self._max} | step {self._step} | default {self._default}")
 
     def __repr__(self):
         return f"{self.__class__} (<{self.key}> [{self._min} - {self._max}])"
@@ -94,15 +95,17 @@ class HonParameterRange(HonParameter):
 
     @value.setter
     def value(self, value):
-        if type(value) == str and type(self._step) == float:
-            value = float(value.replace(",","."))
-        elif type(value) == str:
-            value = int(float(value.replace(",",".")))
-
-        if self._min <= value <= self._max and not value % self._step:
-            self._value = value
-        else:
-            raise ValueError(f"Key [{self.key}] Value [{value}] - Allowed: min {self._min} max {self._max} step {self._step}")
+        try:
+            number = Decimal(str(value).replace(",", "."))
+            step = Decimal(str(self._step))
+            lower = Decimal(str(self._min))
+            if (number.is_finite() and lower <= number <= Decimal(str(self._max))
+                    and step > 0 and (number - lower) % step == 0):
+                self._value = float(number) if isinstance(self._step, float) or number % 1 else int(number)
+                return
+        except InvalidOperation:
+            pass
+        raise ValueError(f"Expected {self._min} to {self._max} in steps of {self._step}")
 
 
 class HonParameterEnum(HonParameter):
@@ -136,6 +139,7 @@ class HonParameterEnum(HonParameter):
 
     @value.setter
     def value(self, value):
+        value = str(value)
         if value in self.values:
             self._value = value
         else:

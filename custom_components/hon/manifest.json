@@ -1,10 +1,11 @@
 {
   "domain": "hon",
   "name": "hOn",
-  "codeowners": ["@gvigroux"],
+  "codeowners": ["@sccsltd"],
   "config_flow": true,
-  "documentation": "https://github.com/gvigroux/hon",
+  "documentation": "https://github.com/sccsltd/hon",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/gvigroux/hon/issues",
-  "version": "0.8.7"
+  "issue_tracker": "https://github.com/sccsltd/hon/issues",
+  "requirements": ["paho-mqtt==2.1.0"],
+  "version": "0.8.8-beta.4"
 }

@@ -1,22 +1,25 @@
 import logging
+import time
+from contextlib import contextmanager
+from collections.abc import Mapping
 import voluptuous as vol
 import ast
 
 from datetime import datetime
 from dateutil.tz import gettz
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_DEVICE_ID, CONF_EMAIL, CONF_PASSWORD
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers import config_validation as cv
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import device_registry as dr
-#from homeassistant.helpers.template import device_id as get_device_id
-from homeassistant.exceptions import HomeAssistantError, ConfigEntryNotReady
+from homeassistant.exceptions import HomeAssistantError, ConfigEntryNotReady, ServiceValidationError
 
-from .const import DOMAIN, PLATFORMS
+from .const import CONF_REALTIME, DOMAIN, PLATFORMS
+from .realtime import HonRealtime
 from .hon import HonConnection, get_hOn_mac
 from .device import HonDevice
+from .cycles import CycleTracker, LAUNDRY, cycle_store
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,93 +38,167 @@ CONFIG_SCHEMA = vol.Schema(
     extra=vol.ALLOW_EXTRA,
 )
 
-#TODO merge all programes names in language file
-
-# This method will update a sensor value with the targetted one for a better user experience
-def update_sensor(hass, device_id, mac, sensor_name, state):
-
-    entity_reg  = er.async_get(hass)
-    entries     = er.async_entries_for_device(entity_reg, device_id)
-
-    # Loop over all entries and update the good one
-    for entry in entries:
-        if( entry.unique_id == mac + '_' + sensor_name):
-            inputStateObject = hass.states.get(entry.entity_id)
-            hass.states.async_set(entry.entity_id, state, inputStateObject.attributes)
-
 def get_parameters(call):
-    parameters_str = call.data.get("parameters", "{}")
-    if type(parameters_str) != str:
-        parameters_str = str(parameters_str)
-    return ast.literal_eval(parameters_str)
+    parameters = call.data.get("parameters", {})
+    if isinstance(parameters, str):
+        try:
+            parameters = ast.literal_eval(parameters)
+        except (ValueError, SyntaxError, RecursionError) as err:
+            raise ServiceValidationError("Invalid hOn parameters") from err
+    if not isinstance(parameters, Mapping) or any(
+        not isinstance(key, str) or not isinstance(value, (str, int, float))
+        for key, value in parameters.items()
+    ):
+        raise ServiceValidationError("Expected a mapping of hOn parameter names to values")
+    return dict(parameters)
 
 
 def _minutes_until(target: datetime, now: datetime) -> int:
     """Return the number of whole minutes until the target time."""
     return max(0, int((target - now).total_seconds() / 60))
 
-#def get_device_ids(hass, call):
-#    device_ids = call.data.get("device_id", [])
-    #entity_ids = call.data.get("entity_id", [])
-    #for entity_id in entity_ids:
-        #device_ids.append(get_device_id(hass, entity_id))
-    #return list(dict.fromkeys(device_ids))
-
 def get_device_ids(hass, call):
-    device_ids = set(call.data.get("device_id", []))
-    entity_ids = call.data.get("entity_id", [])
+    """Accept UI selectors and YAML targets without iterating over string IDs."""
+    ids = []
+    for key in ("device_id", "device", "entity_id"):
+        for target in cv.ensure_list(call.data.get(key)):
+            if not isinstance(target, str) or not target:
+                raise ServiceValidationError("Invalid hOn target")
+            if key == "entity_id":
+                entity = er.async_get(hass).async_get(target)
+                if not entity or not entity.device_id:
+                    raise ServiceValidationError(f"Unknown appliance entity: {target}")
+                target = entity.device_id
+            ids.append(target)
+    if not ids:
+        raise ServiceValidationError("Select at least one hOn appliance")
+    return list(dict.fromkeys(ids))
 
-    ent_reg = er.async_get(hass)
 
-    for entity_id in entity_ids:
-        entry = ent_reg.async_get(entity_id)
-        if entry and entry.device_id:
-            device_ids.add(entry.device_id)
+def _targets(hass, call):
+    """Resolve every appliance before the first write, including across accounts."""
+    connections = [conn for key, conn in hass.data[DOMAIN].items() if key != SERVICE_REGISTRY]
+    targets = {}
+    for device_id in get_device_ids(hass, call):
+        mac = get_hOn_mac(device_id, hass)
+        matches = [dev for conn in connections if (dev := conn.device_for_mac(mac)) is not None]
+        if len(matches) != 1:
+            raise ServiceValidationError("The selected hOn appliance is unavailable or ambiguous")
+        if matches[0] not in targets.values():
+            targets[device_id] = matches[0]
+    return targets
 
-    return list(device_ids)
+
+def _check_control(device):
+    laundry = device.appliance_type in ("WM", "WD", "TD")
+    if (not device.coordinator.last_update_success or device.coordinator.data is False
+            or device.get("attributes.lastConnEvent.category") == "DISCONNECTED"
+            or (laundry and str(device.get("machMode")) == "0")):
+        raise HomeAssistantError(f"{device.name} is offline or has stale data")
+    if laundry and device.has("remoteCtrValid") and device.get_bool("remoteCtrValid") is not True:
+        raise HomeAssistantError(f"Enable remote control on {device.name} first")
 
 
-async def async_get_device_ids(hass, call):
-    device_ids = set(call.data.get("device_id", []))
-    entity_ids = call.data.get("entity_id", [])
+def _check_cycle_confirmed(device):
+    tracker = device.coordinator.cycle_tracker
+    if tracker is not None and tracker.confirming(device) is True:
+        raise HomeAssistantError(f"Wait for the next cycle reading from {device.name} before starting")
 
-    ent_reg = er.async_get(hass)
 
-    for entity_id in entity_ids:
-        entry = ent_reg.async_get(entity_id)
-        if entry and entry.device_id:
-            device_ids.add(entry.device_id)
+@contextmanager
+def _reserve_starts(devices):
+    """Reserve all laundry targets before yielding to the network."""
+    laundry = [device for device in devices if device.appliance_type in LAUNDRY]
+    now = time.monotonic()
+    for device in laundry:
+        _check_cycle_confirmed(device)
+        if device.start_pending or device.start_blocked_until > now:
+            raise HomeAssistantError(f"Start already requested for {device.name}. Check the appliance before retrying.")
+    for device in laundry:
+        device.start_pending = True
+    attempted = set()
+    try:
+        yield attempted
+    finally:
+        for device in laundry:
+            device.start_pending = False
+            if device.mac_address in attempted:
+                # A timeout is ambiguous. Do not dispatch the same start again immediately.
+                device.start_blocked_until = time.monotonic() + 10
 
-    return list(device_ids)
-    
+
+def _watch_recovery(hass, entry, coordinator):
+    """Run discovery again when an initially unreachable appliance comes online."""
+    scheduled = False
+
+    @callback
+    def recovered():
+        nonlocal scheduled
+        if coordinator.last_update_success and not scheduled:
+            scheduled = True
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    entry.async_on_unload(coordinator.async_add_listener(recovered))
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     hon = HonConnection(hass, entry)
     try:
-        result = await hon.async_authorize()
-    except Exception as e:
-        raise ConfigEntryNotReady(f"hOn connection failed: {e}") from e
-    if not result:
-        raise ConfigEntryNotReady("hOn authentication failed")
+        if not await hon.async_authorize():
+            raise ConfigEntryNotReady("hOn authentication failed")
+        waiting = []
+        tracker = None
+        for appliance in hon.appliances:
+            coordinator = await hon.async_get_coordinator(appliance)
+            coordinator.device = HonDevice(hon, coordinator, appliance)
+            if coordinator.device.appliance_type in LAUNDRY:
+                if tracker is None:
+                    tracker = CycleTracker(hass, entry)
+                    await tracker.load()
+                coordinator.cycle_tracker = tracker
+            await coordinator.async_refresh()
+            if not coordinator.last_update_success:
+                hon.pending.add(appliance["macAddress"])
+                waiting.append(coordinator)
+                continue
+            await coordinator.device.discover_commands()
+        if waiting and not hon.appliances:
+            raise ConfigEntryNotReady("No hOn appliance returned a usable state")
 
-    # Log all appliances
-    _LOGGER.debug(f"Appliances: {hon.appliances}")
+        domain = hass.data.setdefault(DOMAIN, {})
+        domain[entry.unique_id] = hon
+        domain.setdefault(SERVICE_REGISTRY, set())
+        if entry.options.get(CONF_REALTIME, False):
+            hon.realtime = HonRealtime(hass, hon)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        for coordinator in waiting:
+            _watch_recovery(hass, entry, coordinator)
+        if hon.realtime is not None:
+            if hon.realtime.topics():
+                entry.async_create_background_task(hass, hon.realtime.run(), "hOn laundry updates")
+            else:
+                _LOGGER.warning("No hOn laundry event topics available, continuing to poll")
+    except BaseException:
+        hass.data.get(DOMAIN, {}).pop(entry.unique_id, None)
+        await hon.async_close()
+        raise
 
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.unique_id] = hon
-    hass.data[DOMAIN].setdefault(SERVICE_REGISTRY, set())
-
-    for appliance in hon.appliances:
-        
-        coordinator = await hon.async_get_coordinator(appliance)
-        coordinator.device = HonDevice(hon, coordinator, appliance)
-        await coordinator.async_config_entry_first_refresh()
-
-        await coordinator.device.load_commands()
-        await coordinator.device.load_statistics()
-
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
+    async def send_direct(call, parameters, appliance_type=None):
+        targets = _targets(hass, call)
+        for device in targets.values():
+            if appliance_type and device.appliance_type != appliance_type:
+                raise ServiceValidationError(f"Expected a {appliance_type} appliance")
+            _check_control(device)
+        starts = (appliance_type == "WM" or "prCode" in parameters or
+                  str(parameters.get("machMode")) == "2" or
+                  str(parameters.get("onOffStatus")) == "1")
+        with _reserve_starts(targets.values() if starts else ()) as attempted:
+            for device in targets.values():
+                if starts and device.appliance_type in LAUNDRY:
+                    _check_cycle_confirmed(device)
+                attempted.add(device.mac_address)
+                await device.coordinator.async_set(parameters)
+                await device.coordinator.async_request_refresh()
 
     async def handle_oven_start(call):
 
@@ -149,9 +226,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             "preheatStatus": "1" if call.data.get("preheat", False) else "0",
         }
 
-        mac = get_hOn_mac(call.data.get("device"), hass)
-
-        return await hon.async_set(mac, "OV", parameters)
+        await send_direct(call, parameters, "OV")
 
     
     async def handle_dishwasher_start(call):
@@ -180,9 +255,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
  #           "prStrDisp": call.data.get("string_display"),
         }
 
-        mac = get_hOn_mac(call.data.get("device"), hass)
-
-        return await hon.async_set(mac, "DW", parameters)
+        await send_direct(call, parameters, "DW")
     
     async def handle_washingmachine_start(call):
 
@@ -244,14 +317,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     "delayTime": delay_time
                 }
 
-        mac = get_hOn_mac(call.data.get("device"), hass)
-
-        json = await hon.async_get_state(mac, "WM")
-
-        if json["category"] != "DISCONNECTED":
-            return await hon.async_set(mac, "WM", parameters)
-        _LOGGER.error(f"This hOn device is disconnected - Mac address [{mac}]")
-
+        choices = {
+            "temp": {"20", "30", "40", "60", "90"},
+            "spinSpeed": {"400", "800", "1000", "1200", "1400"},
+            "mainWashTime": {"5", "10", "15", "20"},
+            "rinseIterations": {"1", "2", "3", "4"},
+            "autoSoftenerStatus": {"0", "1"},
+        }
+        for key, allowed in choices.items():
+            value = parameters[key]
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            if str(value) not in allowed:
+                raise ServiceValidationError(f"Invalid washer setting: {key}")
+            parameters[key] = str(value)
+        await send_direct(call, parameters, "WM")
 
     async def handle_purifier_start(call):
 
@@ -260,192 +340,84 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             "machMode": "2",
         }
 
-        mac = get_hOn_mac(call.data.get("device"), hass)
-
-        return await hon.async_set(mac, "AP", parameters)
+        await send_direct(call, parameters, "AP")
 
     async def handle_purifier_maxmode(call):
 
         parameters = { "machMode": "4" }
 
-        mac = get_hOn_mac(call.data.get("device"), hass)
-
-        return await hon.async_set(mac, "AP", parameters)
+        await send_direct(call, parameters, "AP")
 
     async def handle_purifier_automode(call):
 
         parameters = { "machMode": "2" }
 
-        mac = get_hOn_mac(call.data.get("device"), hass)
-
-        return await hon.async_set(mac, "AP", parameters)
+        await send_direct(call, parameters, "AP")
 
     async def handle_purifier_sleepmode(call):
         parameters = { "machMode": "1" }
-        mac = get_hOn_mac(call.data.get("device"), hass)
-        return await hon.async_set(mac, "AP", parameters)
+        await send_direct(call, parameters, "AP")
 
 
-    # Generic method to set a mode to any hOn device
     async def handle_set_mode(call):
-        #parameters = {"onOffStatus": "1", "machMode": call.data.get("mode", 1)}
-        #return await hon.async_set_parameter(call.data.get("device_id")[0], parameters)
-        device_id = call.data.get("device")
-        mac = get_hOn_mac(device_id, hass)
-        coordinator = await hon.async_get_existing_coordinator(mac)
-        parameters = {"onOffStatus": "1", "machMode": call.data.get("mode", 1)}
-        await coordinator.async_set(parameters)
-        await coordinator.async_request_refresh()
+        await send_direct(call, {"onOffStatus": "1", "machMode": call.data.get("mode", 1)})
 
-    # Generic method to TURN OFF any hOn device
     async def handle_turn_off(call):
-        device_id = call.data.get("device")
-        mac = get_hOn_mac(device_id, hass)
-        
-        coordinator = await hon.async_get_existing_coordinator(mac)
-        parameters = {"onOffStatus": "0", "machMode": "1" }
-        await coordinator.async_set(parameters)
-        await coordinator.async_request_refresh()
+        await send_direct(call, {"onOffStatus": "0", "machMode": "1"})
 
     async def handle_light_on(call):
-        device_id = call.data.get("device")
-        mac = get_hOn_mac(device_id, hass)
-
-        update_sensor(hass, device_id, mac, "light_status" , "on")
-        coordinator = await hon.async_get_existing_coordinator(mac)
-        await coordinator.async_set({"lightStatus": "1"})
-        await coordinator.async_request_refresh()
-
-
-        #entity_registry = er.async_get(hass)
-        #entries         = er.async_entries_for_device(entity_registry, device_id)
-
-        #for entry in entries:
-        #    _LOGGER.warning(entry.entity_id)
-        #    parameters  = {"lightStatus": "1"}
-        #    await entity.async_set(parameters)
-        #    break
-        #
-        #device_registry = dr.async_get(hass)
-        #device = device_registry.async_get(device_id)
-        #identifiers = next(iter(device.identifiers))
-        #
-
-        #mac         = identifiers[1]
-        #type_name   = identifiers[2]
-
-        #parameters  = {"lightStatus": "1"}
-        #await hon.async_set(mac, type_name, parameters)
-
-        #update_sensor(hass, device_id, mac, "light_status" , "on")
-
-        #return await hon.async_set_parameter(call.data.get("device_id")[0], parameters)
+        await send_direct(call, {"lightStatus": "1"})
 
     async def handle_light_off(call):
-        device_id = call.data.get("device")
-        mac = get_hOn_mac(device_id, hass)
-        update_sensor(hass, device_id, mac, "light_status" , "off")
-
-        coordinator = await hon.async_get_existing_coordinator(mac)
-        await coordinator.async_set({"lightStatus": "0"})
-        await coordinator.async_request_refresh()
-
-
+        await send_direct(call, {"lightStatus": "0"})
 
     async def handle_health_mode_on(call):
-        device_id = call.data.get("device")
-        mac = get_hOn_mac(device_id, hass)
-        update_sensor(hass, device_id, mac, "health_mode" , "on")
-
-        coordinator = await hon.async_get_existing_coordinator(mac)
-        await coordinator.async_set({"healthMode": "1"})
-        await coordinator.async_request_refresh()
-
+        await send_direct(call, {"healthMode": "1"})
 
     async def handle_health_mode_off(call):
-        device_id = call.data.get("device")
-        mac = get_hOn_mac(device_id, hass)
-        update_sensor(hass, device_id, mac, "health_mode" , "off")
-
-        coordinator = await hon.async_get_existing_coordinator(mac)
-        await coordinator.async_set({"healthMode": "0"})
-        await coordinator.async_request_refresh()
-    
+        await send_direct(call, {"healthMode": "0"})
 
     async def handle_start_program(call):
-        #device_ids = call.data.get("device_id", [])
-        #entity_ids = call.data.get("entity_id", [])
-        #for entity_id in entity_ids:
-        #    device_ids.append(get_device_id(hass, entity_id))
-        #device_ids = list(dict.fromkeys(device_ids))
-
-        device_ids = get_device_ids(hass, call)
-        
-        for device_id in device_ids:
-            #mac = get_hOn_mac(device_id, hass)
-            #coordinator = await hon.async_get_existing_coordinator(mac)
-            #device = coordinator.device
-
-            device      = hon.get_device(hass, device_id)
-            command     = device.commands.get("startProgram")
-            programs    = command.get_programs()
-            program     = call.data.get("program")
-            if( program not in programs.keys()):
-                keys = ", ".join(programs)
-                raise HomeAssistantError(f"Invalid [Program] value, allowed values [{keys}]")
-
-            parameters  = get_parameters(call)
-            await device.start_command(program, parameters).send()
-
+        program = call.data.get("program")
+        if not isinstance(program, str) or not program:
+            raise ServiceValidationError("Choose a programme to start")
+        parameters = get_parameters(call)
+        commands = []
+        devices = list(_targets(hass, call).values())
+        for device in devices:
+            _check_control(device)
+            commands.append(device.start_command(program, parameters))
+        with _reserve_starts(devices) as attempted:
+            for device, command in zip(devices, commands, strict=True):
+                if device.appliance_type in LAUNDRY:
+                    _check_cycle_confirmed(device)
+                attempted.add(device.mac_address)
+                await command.send()
 
     async def handle_custom_request(call):
-        #device_id   = call.data.get("device")
-        #mac         = get_hOn_mac(device_id, hass)
-        #coordinator = await hon.async_get_existing_coordinator(mac)
-        device_ids = get_device_ids(hass, call)
         parameters = get_parameters(call)
-        for device_id in device_ids:
-            device = hon.get_device(hass, device_id)
-            await device.coordinator.async_set(parameters)
-            await device.coordinator.async_request_refresh()
-
+        if not parameters:
+            raise ServiceValidationError("Provide at least one hOn parameter")
+        await send_direct(call, parameters)
 
     async def handle_update_settings(call):
-        #device_ids = call.data.get("device_id", [])
-        #entity_ids = call.data.get("entity_id", [])
-        #for entity_id in entity_ids:
-        #    device_ids.append(get_device_id(hass, entity_id))
-        #device_ids = list(dict.fromkeys(device_ids))
-        device_ids = get_device_ids(hass, call)
         parameters = get_parameters(call)
-
-        for device_id in device_ids:
-            #mac = get_hOn_mac(device_id, hass)
-            #coordinator = await hon.async_get_existing_coordinator(mac)
-            #device = coordinator.device
-            device = hon.get_device(hass, device_id)
-            await device.settings_command(parameters).send()
-
+        if not parameters:
+            raise ServiceValidationError("Provide at least one hOn setting")
+        commands = []
+        for device in _targets(hass, call).values():
+            _check_control(device)
+            commands.append(device.settings_command(parameters))
+        for command in commands:
+            await command.send()
 
     async def async_get_setting(call: ServiceCall):
-        """Handle the get_setting service call."""
         parameter = call.data.get("parameter")
-        device_ids = get_device_ids(hass, call)
-
-        results = {}
-
-        for device_id in device_ids:
-            device = hon.get_device(hass, device_id)
-            _LOGGER.warning(device)
-            results[device_id] = device.get(parameter)
-
-        # Retourner la valeur (optionnel : log pour voir dans les logs)
-        _LOGGER.warning("get_setting results: %s", results)
-        # On émet un événement avec les résultats
+        if not isinstance(parameter, str) or not parameter:
+            raise ServiceValidationError("Select an hOn setting")
+        results = {key: device.get(parameter) for key, device in _targets(hass, call).items()}
         hass.bus.async_fire("hon_get_setting_result", {"results": results})
         return results
-
-
 
     services = {
         "turn_on_washingmachine": handle_washingmachine_start,
@@ -501,3 +473,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data.pop(DOMAIN, None)
 
     return True
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry):
+    """Forget saved laundry cycles only when the account is removed."""
+    await cycle_store(hass, entry).async_remove()

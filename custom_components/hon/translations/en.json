@@ -21,6 +21,18 @@
             "auth_error": "Your login attempt has failed. Make sure the username and password are correct."
         }
     },
+    "options": {
+        "step": {
+            "init": {
+                "description": "Use the hOn cloud event channel to refresh washer and dryer states sooner. Regular polling stays enabled.",
+                "data": {
+                    "realtime_laundry": "Enable real-time laundry updates (MQTT)",
+                    "adaptive_laundry": "Poll every 30 seconds while running and every 2 minutes when idle",
+                    "unload_reminders": "Send a Home Assistant event after 15 minutes with the door still closed"
+                }
+            }
+        }
+    },
     "entity": {
         "select": {
             "ac_machmode": {

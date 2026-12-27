@@ -81,7 +81,12 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
     for appliance in hon.appliances:
         if appliance['applianceTypeId'] == 11:
             coordinator = await hon.async_get_coordinator(appliance)
-            await coordinator.async_config_entry_first_refresh()
+            if coordinator.device.command_status == "retrying":
+                def add_climate(coord=coordinator, item=appliance):
+                    async_add_entities([HonClimateEntity(hass, coord, entry, item)])
+
+                coordinator.device.on_commands_ready(add_climate)
+                continue
             try:
                 appliances.append(HonClimateEntity(hass, coordinator, entry, appliance))
             except Exception:
