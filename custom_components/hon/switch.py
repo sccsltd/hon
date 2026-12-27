@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Any
 
 
+from . import _verify_control
 from .const import DOMAIN
 from .device import HonDevice, STICKY_PARAMETERS
 from .parameter import HonParameterRange
@@ -209,6 +210,8 @@ class HonSwitchEntity(HonBaseSwitchEntity, RestoreEntity):
         return not state if self.invert and state is not None else state
 
     async def _set_state(self, turn_on):
+        if self.coordinator.primary is not None:
+            await _verify_control(self._device)
         key = self.entity_description.key
         value = self._target_value(turn_on)
         setting = self._setting()

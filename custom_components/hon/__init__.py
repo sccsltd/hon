@@ -99,6 +99,14 @@ def _check_control(device):
         raise HomeAssistantError(f"Enable remote control on {device.name} first")
 
 
+async def _verify_control(device):
+    """A long MQTT verification interval must not authorize a stale command."""
+    coordinator = device.coordinator
+    if device.appliance_type in LAUNDRY and coordinator.primary is not None:
+        await coordinator.async_refresh()
+    _check_control(device)
+
+
 def _check_cycle_confirmed(device):
     tracker = device.coordinator.cycle_tracker
     if tracker is not None and tracker.confirming(device) is True:
@@ -111,6 +119,8 @@ def _reserve_starts(devices):
     laundry = [device for device in devices if device.appliance_type in LAUNDRY]
     now = time.monotonic()
     for device in laundry:
+        if device.coordinator.primary is None:
+            _check_control(device)
         _check_cycle_confirmed(device)
         if device.start_pending or device.start_blocked_until > now:
             raise HomeAssistantError(f"Start already requested for {device.name}. Check the appliance before retrying.")
@@ -185,15 +195,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     async def send_direct(call, parameters, appliance_type=None):
         targets = _targets(hass, call)
-        for device in targets.values():
-            if appliance_type and device.appliance_type != appliance_type:
-                raise ServiceValidationError(f"Expected a {appliance_type} appliance")
-            _check_control(device)
         starts = (appliance_type == "WM" or "prCode" in parameters or
                   str(parameters.get("machMode")) == "2" or
                   str(parameters.get("onOffStatus")) == "1")
         with _reserve_starts(targets.values() if starts else ()) as attempted:
             for device in targets.values():
+                if appliance_type and device.appliance_type != appliance_type:
+                    raise ServiceValidationError(f"Expected a {appliance_type} appliance")
+                await _verify_control(device)
+            for device in targets.values():
+                _check_control(device)
                 if starts and device.appliance_type in LAUNDRY:
                     _check_cycle_confirmed(device)
                 attempted.add(device.mac_address)
@@ -384,11 +395,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         parameters = get_parameters(call)
         commands = []
         devices = list(_targets(hass, call).values())
-        for device in devices:
-            _check_control(device)
-            commands.append(device.start_command(program, parameters))
         with _reserve_starts(devices) as attempted:
+            for device in devices:
+                await _verify_control(device)
+                commands.append(device.start_command(program, parameters))
             for device, command in zip(devices, commands, strict=True):
+                _check_control(device)
                 if device.appliance_type in LAUNDRY:
                     _check_cycle_confirmed(device)
                 attempted.add(device.mac_address)
@@ -406,7 +418,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             raise ServiceValidationError("Provide at least one hOn setting")
         commands = []
         for device in _targets(hass, call).values():
-            _check_control(device)
+            await _verify_control(device)
             commands.append(device.settings_command(parameters))
         for command in commands:
             await command.send()

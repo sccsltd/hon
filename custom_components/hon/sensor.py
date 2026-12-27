@@ -48,6 +48,7 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities) -> Non
         appliances.append(HonBaseProgramName(hass, coordinator, entry, appliance))
         if device.appliance_type in LAUNDRY:
             appliances.append(HonLaundrySummary(coordinator, hon))
+            appliances.append(HonDiagnosticSensor(coordinator, hon, "update_source", "Update source"))
         for key, name in (("connection", "Connection"), ("last_success", "Last successful update"),
                           ("response_ms", "Cloud response time"), ("mqtt", "MQTT status")):
             if key != "mqtt" or device.appliance_type in LAUNDRY:
@@ -325,14 +326,25 @@ class HonLaundrySummary(CoordinatorEntity, SensorEntity):
         remaining = device.getInt("remainingTimeMM") if active else None
         duration = device.getInt("prTime")
         progress = None
+        progress_source = None
+        started = record.get("started")
         if remaining is not None and duration and 0 <= remaining <= duration:
             progress = round(100 * (duration - remaining) / duration)
+            progress_source = "programme"
+        elif (remaining is not None and remaining > 0 and isinstance(started, (float, int))
+              and self.native_value in ("Running", "Ending")):
+            elapsed = datetime.now(timezone.utc).timestamp() - started
+            if elapsed >= 0:
+                progress = min(99, round(100 * elapsed / (elapsed + 60 * remaining)))
+                progress_source = "estimated"
         return {
             "hon_laundry": True, "connection": connection_state(self.coordinator),
             "mqtt": listener_state(self._hon, device),
             "programme": record.get("label") or record.get("program"),
             "started": record.get("started"), "remaining_minutes": remaining,
-            "progress": progress, "door_open": device.get_bool("doorStatus"),
+            "progress": progress, "progress_source": progress_source,
+            "update_source": self.coordinator.update_source,
+            "door_open": device.get_bool("doorStatus"),
             "reminder_due": (record.get("reminder") or {}).get("due"),
             "history": record.get("history", []), "faults": record.get("faults", []),
             "poll_seconds": int(self.coordinator.update_interval.total_seconds()),
@@ -729,11 +741,26 @@ class HonBaseEnd(HonBaseSensorEntity):
 
         self._attr_available = True
         try:
-            self._attr_native_value = datetime.now(timezone.utc).replace(
+            estimate = datetime.now(timezone.utc).replace(
                 second=0, microsecond=0
             ) + timedelta(minutes=delay + remaining)
         except OverflowError:
             self._attr_native_value = None
+            return
+        # Polls cross the minute boundary before the appliance reports its
+        # next tick. Hold a one-minute wobble within the same running cycle.
+        running = self._device.appliance_type in LAUNDRY and str(self._device.get("machMode")) == "2"
+        tracker = self.coordinator.cycle_tracker
+        cycle = tracker.record(self._device).get("cycle_id") if running and tracker else None
+        key = (cycle, delay, self._device.get("prPhase"), self._device.get("prCode"))
+        previous = getattr(self, "_attr_native_value", None)
+        if (running and previous is not None and getattr(self, "_estimate_key", None) == key
+                and abs(estimate - previous) <= timedelta(minutes=1)
+                and self._estimate_remaining - remaining in (0, 1)):
+            estimate = previous
+        self._estimate_key = key if running else None
+        self._estimate_remaining = remaining
+        self._attr_native_value = estimate
 
 
 ##############################################################################

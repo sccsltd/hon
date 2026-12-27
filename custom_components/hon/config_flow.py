@@ -17,7 +17,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 
-from .const import CONF_ADAPTIVE, CONF_REMINDERS, CONF_REALTIME, DOMAIN, CONF_ID_TOKEN, CONF_FRAMEWORK, CONF_COGNITO_TOKEN, CONF_REFRESH_TOKEN
+from .const import CONF_ADAPTIVE, CONF_PRIMARY, CONF_REMINDERS, CONF_REALTIME, DOMAIN, CONF_ID_TOKEN, CONF_FRAMEWORK, CONF_COGNITO_TOKEN, CONF_REFRESH_TOKEN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,13 +148,22 @@ class HonOptionsFlow(config_entries.OptionsFlowWithReload):
     """Configure optional, read-only laundry event notifications."""
 
     async def async_step_init(self, user_input=None):
+        options = {**self.config_entry.options, **(user_input or {})}
+        errors = {}
         if user_input is not None:
-            return self.async_create_entry(data={**self.config_entry.options, **user_input})
+            if options.get(CONF_PRIMARY) and not (
+                options.get(CONF_REALTIME) and options.get(CONF_ADAPTIVE, True)
+            ):
+                errors["base"] = "primary_requires_mqtt"
+            else:
+                return self.async_create_entry(data=options)
         return self.async_show_form(
             step_id="init",
+            errors=errors,
             data_schema=vol.Schema({
-                vol.Required(CONF_REALTIME, default=self.config_entry.options.get(CONF_REALTIME, False)): bool,
-                vol.Required(CONF_ADAPTIVE, default=self.config_entry.options.get(CONF_ADAPTIVE, True)): bool,
-                vol.Required(CONF_REMINDERS, default=self.config_entry.options.get(CONF_REMINDERS, False)): bool,
+                vol.Required(CONF_REALTIME, default=options.get(CONF_REALTIME, False)): bool,
+                vol.Required(CONF_ADAPTIVE, default=options.get(CONF_ADAPTIVE, True)): bool,
+                vol.Required(CONF_PRIMARY, default=options.get(CONF_PRIMARY, False)): bool,
+                vol.Required(CONF_REMINDERS, default=options.get(CONF_REMINDERS, False)): bool,
             }),
         )

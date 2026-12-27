@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from custom_components.hon.config_flow import HonFlowHandler, HonOptionsFlow
-from custom_components.hon.const import CONF_ADAPTIVE, CONF_REMINDERS, CONF_REALTIME
+from custom_components.hon.const import CONF_ADAPTIVE, CONF_PRIMARY, CONF_REMINDERS, CONF_REALTIME
 from custom_components.hon.realtime import HonRealtime, parse_parameters
 
 TOPIC = "test/appliancestatus"
@@ -42,7 +42,7 @@ async def test_options_flow_default_and_enable():
     flow.handler = "test"
     flow.hass.config_entries.async_get_known_entry.return_value = entry
     form = await flow.async_step_init()
-    assert form["data_schema"]({}) == {CONF_REALTIME: False, CONF_ADAPTIVE: True, CONF_REMINDERS: False}
+    assert form["data_schema"]({}) == {CONF_REALTIME: False, CONF_ADAPTIVE: True, CONF_PRIMARY: False, CONF_REMINDERS: False}
     result = await flow.async_step_init({CONF_REALTIME: True})
     assert result["data"] == {CONF_REALTIME: True}
 

@@ -1,4 +1,4 @@
-"""Use hOn notifications to request verified snapshots, never to overwrite state.
+"""Use hOn notifications for verified snapshots and opt-in live countdowns.
 
 MQTT transport adapted from Pedro Lourenço Duarte, gvigroux/hon PR 410
 (commit a8639fd, MIT). The periodic coordinator poll remains enabled.
@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from homeassistant.core import callback
+
+from .primary import PrimaryUpdates
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +59,7 @@ class HonRealtime:
         self._closed = False
         self._shutdown = asyncio.Event()
         self._finish = None
+        self._primary = set()
 
     def status(self, mac):
         if mac not in self.topics().values():
@@ -79,6 +82,9 @@ class HonRealtime:
     @callback
     def close(self):
         self._closed = True
+        for primary in self._primary:
+            primary.close()
+        self._primary.clear()
         self._shutdown.set()
         if self._finish:
             self._finish("disconnected")
@@ -147,6 +153,8 @@ class HonRealtime:
                 self._subscribed.clear()
                 closed.set()
                 ready.set()
+                for primary in self._primary:
+                    primary.link(False)
 
         def acknowledged(topic):
             if self._closed or closed.is_set():
@@ -157,6 +165,13 @@ class HonRealtime:
                 self._connections += 1
                 self._connected_at = loop.time()
                 ready.set()
+                # Presence alone cannot report a start or a finish.
+                for mac in {owner for topic, owner in topics.items() if STATUS_TOPIC in topic}:
+                    device = self._hon.device_for_mac(mac)
+                    if device is not None and isinstance(device.coordinator.primary, PrimaryUpdates):
+                        primary = device.coordinator.primary
+                        self._primary.add(primary)
+                        primary.link(True)
 
         def deliver(topic, payload):
             if not closed.is_set() and topic in self._subscribed:
@@ -245,16 +260,22 @@ class HonRealtime:
 
     @callback
     def handle_message(self, topic, mac, payload):
-        """Use a notification only as a hint. Old and duplicated packets cannot write state."""
+        """Verify control and cycle changes over HTTP, even in primary mode."""
         device = self._hon.device_for_mac(mac)
         if self._closed or device is None:
             return
-        self._last_message[mac] = datetime.now(timezone.utc)
+        now = self._last_message[mac] = datetime.now(timezone.utc)
+        primary = device.coordinator.primary
         if PRESENCE_TOPIC not in topic:
             values = parse_parameters(payload)
             watched = {"machMode", "prPhase", "errors", "error", "remoteCtrValid", "onOffStatus", "doorStatus"}
-            if not any(str(device.get(key)) != str(values[key]) for key in watched & values.keys()):
+            if isinstance(primary, PrimaryUpdates):
+                watched.add("prCode")
+            changed = any(str(device.get(key)) != str(values[key]) for key in watched & values.keys())
+            if not changed and not (isinstance(primary, PrimaryUpdates) and primary.receive(payload, now)):
                 return
+        if isinstance(primary, PrimaryUpdates):
+            primary.invalidate(follow_up=True)
         loop = self._hass.loop
         due = self._last_request.get(mac, -REFRESH_INTERVAL) + REFRESH_INTERVAL
         if loop.time() < due:

@@ -22,12 +22,16 @@
         }
     },
     "options": {
+        "error": {
+            "primary_requires_mqtt": "Enable real-time updates and adaptive polling to use MQTT as the primary source."
+        },
         "step": {
             "init": {
-                "description": "Use the hOn cloud event channel to refresh washer and dryer states sooner. Regular polling stays enabled.",
+                "description": "With MQTT as the primary source, verified countdown changes appear immediately. Full checks run every 10 minutes during active updates and every 30 minutes when idle. Normal polling resumes if the stream goes quiet while running.",
                 "data": {
                     "realtime_laundry": "Enable real-time laundry updates (MQTT)",
-                    "adaptive_laundry": "Poll every 30 seconds while running and every 2 minutes when idle",
+                    "adaptive_laundry": "Adapt polling to the appliance state",
+                    "primary_laundry": "Prefer MQTT with backup polling (experimental)",
                     "unload_reminders": "Send a Home Assistant event after 15 minutes with the door still closed"
                 }
             }

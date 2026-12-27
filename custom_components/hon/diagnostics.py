@@ -37,6 +37,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
             "consecutive_failures": coordinator.failed_polls,
             "commands": "pending" if device.mac_address in hon.pending else device.command_status,
             "mqtt": listener_state(hon, device),
+            "update_source": coordinator.update_source,
+            "poll_seconds": int(coordinator.update_interval.total_seconds()),
             "mqtt_details": hon.realtime.diagnostics(device.mac_address) if hon.realtime else {},
         })
     return {"appliances": devices}

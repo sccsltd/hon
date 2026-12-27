@@ -18,7 +18,8 @@ import time
 import aiohttp
 from homeassistant.exceptions import HomeAssistantError
 from datetime import datetime, timedelta, timezone
-from .const import CONF_ADAPTIVE, DOMAIN, APPLIANCE_DEFAULT_NAME
+from .const import CONF_ADAPTIVE, CONF_PRIMARY, CONF_REALTIME, DOMAIN, APPLIANCE_DEFAULT_NAME
+from .primary import PrimaryUpdates
 from .cycles import LAUNDRY
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,6 +50,11 @@ class HonBaseCoordinator(DataUpdateCoordinator):
         self.cycle_tracker = None
         self.adaptive = (appliance.get("applianceTypeName") in LAUNDRY and
                          (config_entry is None or config_entry.options.get(CONF_ADAPTIVE, True)))
+        self.primary = None
+        if (self.adaptive and config_entry is not None
+                and config_entry.options.get(CONF_PRIMARY) is True
+                and config_entry.options.get(CONF_REALTIME) is True):
+            self.primary = PrimaryUpdates(self)
         self.last_success = None
         self.response_ms = None
         self.failed_polls = 0
@@ -66,13 +72,21 @@ class HonBaseCoordinator(DataUpdateCoordinator):
             _LOGGER.warning(f"Invalid appliance data in {appliance}" )
 
 
+    @property
+    def update_source(self):
+        return self.primary.source if self.primary else "polling"
+
     async def _async_update_data(self):
+        revision = self.primary.revision if self.primary else None
+        requested_at = datetime.now(timezone.utc)
         started = time.monotonic()
         initial = self._last_good is None
         previous = self._device.get("machMode")
         try:
             await self._device.load_context()
         except (UpdateFailed, HomeAssistantError, aiohttp.ClientError, TimeoutError, ValueError) as err:
+            if self.primary:
+                self.primary.invalidate()
             self.failed_polls += 1
             if self.adaptive:
                 delay = (60, 60, 120, 240, 300)[min(self.failed_polls - 1, 4)]
@@ -107,6 +121,8 @@ class HonBaseCoordinator(DataUpdateCoordinator):
                 interval = 120
             if self._device.get("attributes.lastConnEvent.category") == "DISCONNECTED":
                 interval = 60
+            if self.primary:
+                interval = self.primary.verified_interval(revision, requested_at, interval)
             self.update_interval = timedelta(seconds=interval)
         await self._device.load_statistics(finished=finished)
         await self._device.discover_commands(retry=True)

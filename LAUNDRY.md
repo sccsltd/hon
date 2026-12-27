@@ -1,6 +1,27 @@
-# hOn 0.8.8-beta.4
+# hOn 0.8.8-beta.5
 
 This fork builds on 0.8.7. Existing entity IDs and numeric mode values are retained.
+
+## New in beta.5
+
+**Prefer MQTT with backup polling** is experimental and off by default. Existing installations keep their current polling and notification options. To try it, open **Settings → Devices & services → hOn → Configure**. Enable real-time laundry updates, adaptive polling and the new MQTT preference together. To return to the previous behaviour, clear only the preference.
+
+The **Update source** sensor shows `mqtt`, `polling` or `reconnecting` for each laundry appliance. The MQTT status sensor reports the shared broker connection. A running appliance can still use polling while another on the same account receives timely updates.
+
+| Situation | What the integration does |
+| --- | --- |
+| Connection established or restored | Read full state before accepting timer changes. |
+| Running with fresh MQTT readings | Apply matching one-minute countdown ticks immediately. Check the cloud every 10 minutes. |
+| Ready or finished, with no pending reminder | Verify every 30 minutes while subscribed. |
+| No usable running updates for 60 seconds on a washer or 150 seconds on a dryer or combination machine | Request a full reading and resume normal adaptive polling for that appliance. |
+| MQTT disconnects | Request current state for every affected appliance and resume polling. |
+| Mode, phase, fault, programme, power, door or remote permission changes | Request a cloud reading and a short follow-up. Only verified snapshots can complete a cycle or generate an event. |
+| Countdown jumps, increases or reaches zero | Check the cloud before accepting it. A zero timer cannot finish the cycle on its own. |
+| Paused, ending, offline, awaiting start confirmation or an unload reminder | Keep the shorter adaptive intervals. |
+
+The integration discards retained messages. To change the timer directly, a packet must have a fresh timestamp and match the previous value for a running cycle. The integration still reads the cloud before sending laundry service commands in this mode. An idle machine may be silent for long periods. If the broker misses a start entirely, detection can take up to the next idle check. Leave the preference off if prompt detection matters more than reducing requests.
+
+The Laundry summary uses `progress_source` to distinguish programme duration from estimated progress. When duration is unavailable, the estimate uses elapsed time since an observed start divided by elapsed plus remaining time. It includes previous pauses and can move backwards when the appliance revises its estimate. The end time ignores a one-minute wobble between countdown ticks and reflects phase changes and genuine time revisions.
 
 ## New in beta.4
 
@@ -54,7 +75,7 @@ Each appliance reports connection health, the last successful snapshot time and 
 
 In Home Assistant, open **Settings → Devices & services → hOn → Configure** and enable **Enable real-time laundry updates**. Leave it off for ordinary polling. The option uses the hOn cloud's read-only event channel and does not require a local MQTT broker.
 
-The listener requests a fresh snapshot when it sees a relevant change in mode, phase, fault, remote control, power or presence. It ignores retained messages and limits requests to one per appliance every five seconds. A burst queues one final refresh at the end of the five-second interval. Events cannot write a new state directly. If notifications are missing or delayed, updates continue through polling.
+The listener requests a fresh snapshot when it sees a relevant change in mode, phase, fault, remote control, power, door status or presence. It ignores retained messages and limits message-triggered requests to one per appliance every five seconds. A burst queues one final refresh at the end of that interval. With the experimental preference off, messages only request fresh snapshots. If notifications are missing or delayed, updates continue through polling.
 
 This feature adapts the transport from [upstream PR 410](https://github.com/gvigroux/hon/pull/410). Availability of topics and delivery speed depend on the appliance and account. The listener and commands have been tested offline with simulated responses.
 
