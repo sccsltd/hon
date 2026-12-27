@@ -320,6 +320,12 @@ class HonDevice(CoordinatorEntity):
         return self._prepare_command("stopProgram", parameters)
 
     @property
+    def command_retry_seconds(self):
+        if self._retry_commands is None:
+            return None
+        return max(1, math.ceil(self._retry_commands - time.monotonic()))
+
+    @property
     def command_status(self):
         if self._retry_commands is not None:
             return "retrying"
@@ -340,7 +346,9 @@ class HonDevice(CoordinatorEntity):
             self._retry_commands = time.monotonic() + self._command_delay
             self._command_delay = min(1800, self._command_delay * 2)
             if not retry:
-                _LOGGER.warning("Command discovery failed for %s, will retry", self.name)
+                if self.coordinator.adaptive:
+                    self.coordinator.limit_discovery_delay()
+                _LOGGER.warning("Command discovery failed for %s, will retry", self.appliance_type)
             return
         self._retry_commands = None
         listeners, self._command_listeners = self._command_listeners, []

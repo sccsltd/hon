@@ -256,7 +256,9 @@ class HonDiagnosticSensor(CoordinatorEntity, SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _unrecorded_attributes = frozenset({
         "message_count", "last_message_age_seconds", "last_message",
-        "cloud_reads", "estimated_polls_saved",
+        "cloud_reads", "estimated_polls_saved", "last_usable_status", "last_usable_age_seconds",
+        "last_countdown", "last_countdown_age_seconds", "countdown_updates",
+        "delayed_count", "rejected_count", "last_outcome",
     })
     _attr_has_entity_name = True
 
@@ -334,8 +336,11 @@ class HonLaundrySummary(CoordinatorEntity, SensorEntity):
         progress = None
         progress_source = None
         started = record.get("started")
-        if remaining is not None and duration and 0 <= remaining <= duration:
-            progress = round(100 * (duration - remaining) / duration)
+        if self.native_value == "Finished" and record.get("history"):
+            progress = 100
+            progress_source = "finished"
+        elif remaining is not None and duration and 0 <= remaining <= duration:
+            progress = min(99, round(100 * (duration - remaining) / duration))
             progress_source = "programme"
         elif (remaining is not None and remaining > 0 and isinstance(started, (float, int))
               and self.native_value in ("Running", "Ending")):
@@ -405,8 +410,6 @@ class HonBaseProgramName(HonBaseSensorEntity):
         self._attr_icon = "mdi:playlist-play"
 
     def coordinator_update(self):
-        _LOGGER.debug(f"[{self._name}] All attributes: {self._device.attributes}")
-        
         program_name = self._device.getProgramName()
         _LOGGER.debug(f"[{self._name}] getProgramName() returned: {program_name}")
         

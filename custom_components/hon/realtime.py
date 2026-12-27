@@ -5,7 +5,7 @@ MQTT transport adapted from Pedro Lourenço Duarte, gvigroux/hon PR 410
 """
 
 import asyncio
-import json
+from collections import Counter, defaultdict
 import logging
 import secrets
 import ssl
@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from homeassistant.core import callback
 
-from .primary import PrimaryUpdates
+from .primary import PrimaryUpdates, read_status
 from .recording import MessageCapture
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,15 +33,48 @@ PRESENCE_TOPIC = "/presence/"
 
 
 def parse_parameters(payload):
-    """Return {name: value} from a status message, or {} when it can't be read."""
-    try:
+    """Extract the same change hints used by the listener, without device checks."""
+    sample = read_status(payload, None, datetime.now(timezone.utc))
+    return {key: new for key, (_, new) in sample.fields.items() if new is not None}
+
+
+class DeliveryStats:
+    """Separate packet arrivals from useful updates for a single appliance."""
+
+    def __init__(self):
+        self.counts = Counter()
+        self.last = self.usable = self.countdown = self.outcome = None
+
+    def observe(self, now, outcome):
+        self.last = now
+        self.outcome = outcome
+        self.counts[outcome] += 1
+        if outcome in {"telemetry", "countdown", "verify_change", "verify_countdown", "verify_drift"}:
+            self.usable = now
+        if outcome == "countdown":
+            self.countdown = now
+
+    def details(self):
+        now = datetime.now(timezone.utc)
+
+        def age(stamp):
+            return max(0, int((now - stamp).total_seconds())) if stamp else None
+
+        rejected = ("delayed", "future", "wrong_device", "invalid", "undated",
+                    "out_of_order", "invalid_telemetry")
         return {
-            item["parName"]: item["parNewVal"]
-            for item in json.loads(payload).get("parameters", [])
-            if item.get("parNewVal") is not None
+            "last_message": self.last.isoformat() if self.last else None,
+            "last_message_age_seconds": age(self.last),
+            "message_count": self.counts.total(),
+            "last_usable_status": self.usable.isoformat() if self.usable else None,
+            "last_usable_age_seconds": age(self.usable),
+            "last_countdown": self.countdown.isoformat() if self.countdown else None,
+            "last_countdown_age_seconds": age(self.countdown),
+            "countdown_updates": self.counts["countdown"],
+            "delayed_count": self.counts["delayed"],
+            "rejected_count": sum(self.counts[key] for key in rejected),
+            "last_outcome": self.outcome,
         }
-    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        return {}
 
 
 class HonRealtime:
@@ -52,8 +85,7 @@ class HonRealtime:
         self._hon = hon
         self._status = "disconnected"
         self._subscribed = set()
-        self._last_message = {}
-        self._message_count = {}
+        self._delivery = defaultdict(DeliveryStats)
         self.captures = {}
         self._connections = 0
         self._connected_at = None
@@ -81,14 +113,10 @@ class HonRealtime:
         expected = {topic for topic, owner in self.topics().items() if owner == mac}
         if not expected:
             return {}
-        last = self._last_message.get(mac)
-        age = max(0, int((datetime.now(timezone.utc) - last).total_seconds())) if last else None
         return {
             "subscribed_topics": len(expected & self._subscribed),
             "expected_topics": len(expected),
-            "last_message": last.isoformat() if last else None,
-            "last_message_age_seconds": age,
-            "message_count": self._message_count.get(mac, 0),
+            **self._delivery[mac].details(),
             "reconnects": max(0, self._connections - 1),
         }
 
@@ -280,21 +308,39 @@ class HonRealtime:
         device = self._hon.device_for_mac(mac)
         if self._closed or device is None:
             return
-        now = self._last_message[mac] = datetime.now(timezone.utc)
-        self._message_count[mac] = self._message_count.get(mac, 0) + 1
-        if capture := self.captures.get(mac):
-            capture.append(now, PRESENCE_TOPIC in topic, payload)
+        now = datetime.now(timezone.utc)
         primary = device.coordinator.primary
-        if PRESENCE_TOPIC not in topic:
-            values = parse_parameters(payload)
+        if not isinstance(primary, PrimaryUpdates):
+            primary = None
+        was_live = primary is not None and primary.source == "mqtt"
+        presence = PRESENCE_TOPIC in topic
+        refresh = presence
+        outcome = "presence"
+        delay_ms = None
+        if not presence:
+            sample = read_status(payload, device, now)
+            delay_ms = sample.delay_ms
             watched = {"machMode", "prPhase", "errors", "error", "remoteCtrValid", "onOffStatus", "doorStatus"}
-            if isinstance(primary, PrimaryUpdates):
+            if primary:
                 watched.add("prCode")
-            changed = any(str(device.get(key)) != str(values[key]) for key in watched & values.keys())
-            if not changed and not (isinstance(primary, PrimaryUpdates) and primary.receive(payload, now)):
-                return
-        if isinstance(primary, PrimaryUpdates):
-            primary.invalidate(follow_up=True)
+            # An undated change can request a read, but cannot mutate state.
+            refresh = any(new is not None and str(device.get(key)) != str(new)
+                          for key, (_, new) in sample.fields.items() if key in watched)
+            if primary:
+                outcome = primary.receive(sample, refresh)
+                refresh = refresh or outcome in {"verify_countdown", "verify_drift"}
+            else:
+                outcome = sample.error or ("verify_change" if refresh else "ignored")
+        notify = outcome == "countdown" or (outcome == "telemetry" and not was_live)
+        self._delivery[mac].observe(now, outcome)
+        if capture := self.captures.get(mac):
+            capture.append(now, presence, payload, outcome=outcome, delay_ms=delay_ms)
+        if notify:
+            device.coordinator.async_update_listeners()
+        if not refresh:
+            return
+        if primary:
+            primary.invalidate(follow_up=outcome != "verify_drift")
         loop = self._hass.loop
         due = self._last_request.get(mac, -REFRESH_INTERVAL) + REFRESH_INTERVAL
         if loop.time() < due:

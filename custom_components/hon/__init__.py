@@ -209,6 +209,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     _check_cycle_confirmed(device)
                 attempted.add(device.mac_address)
                 await device.coordinator.async_set(parameters)
+                primary = device.coordinator.primary
+                if primary is not None and (appliance_type == "WM" or "prCode" in parameters
+                                            or str(parameters.get("machMode")) == "2"):
+                    primary.start_accepted()
                 await device.coordinator.async_request_refresh()
 
     async def handle_oven_start(call):
@@ -405,6 +409,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     _check_cycle_confirmed(device)
                 attempted.add(device.mac_address)
                 await command.send()
+                if device.coordinator.primary is not None:
+                    device.coordinator.primary.start_accepted()
+                    hass.async_create_task(device.coordinator.async_request_refresh())
 
     async def handle_custom_request(call):
         parameters = get_parameters(call)

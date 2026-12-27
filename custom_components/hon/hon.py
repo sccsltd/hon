@@ -235,7 +235,7 @@ class HonConnection:
             return {}
         if str(result.pop("resultCode", None)) != "0":
             raise UpdateFailed("hOn rejected command discovery")
-        _LOGGER.debug(f"Commands: {result}")
+        _LOGGER.debug("Received %d hOn command catalogue entries", len(result))
         return result
 
     async def async_get_context(self, device):

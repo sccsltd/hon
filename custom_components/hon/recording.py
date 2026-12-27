@@ -85,12 +85,17 @@ class MessageCapture:
         self._total = 0
 
     @callback
-    def append(self, now, presence, payload):
+    def append(self, now, presence, payload, *, outcome=None, delay_ms=None):
         if not self.active:
             return
         row = {"received": now.isoformat(), "kind": "presence" if presence else "status"}
         if not presence:
-            row.update(_status(payload))
+            if outcome != "wrong_device":
+                row.update(_status(payload))
+            if outcome is not None:
+                row["outcome"] = outcome
+            if delay_ms is not None:
+                row["delay_ms"] = delay_ms
         self._rows.append(row)
         self._total += 1
 

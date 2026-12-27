@@ -1,6 +1,24 @@
-# hOn 0.8.8-beta.6
+# hOn 0.8.8-beta.7
 
 This fork builds on 0.8.7. Existing entity IDs and numeric mode values are retained.
+
+## New in beta.7
+
+### MQTT and backup polling
+
+With **Prefer MQTT with backup polling** enabled, a confirmed one-minute washer hold or ten-minute dryer hold uses two-minute cloud checks. This limits requests from a quiet dryer and checks a washer that keeps sending sensor readings after it finishes. A missed finish during a hold can take up to the next check to detect once the cloud reflects the change. Outages can take longer. The ordinary ten-minute running and thirty-minute idle intervals still apply outside holds when the stream is healthy.
+
+- A fresh start or finish signal requests a cloud reading. If the mode still disagrees, hOn checks again around 15, 30, 60 and 120 seconds after the signal. Confirmation stops those checks. Motor and temperature updates cannot clear them. An accepted Home Assistant start also requests verification. The integration never resends a start as part of verification.
+- A phase change, pause, fault or lost appliance connection clears hold tracking. A broker disconnect restores ordinary adaptive polling. Command discovery can bring the next check forward when controls need to be recovered.
+- If a cloud reading undoes the most recent one-minute MQTT tick on the same programme and phase, hOn retains that tick for one extra check. The recheck normally occurs about 50 seconds after the tick, allowing at least 15 seconds after the disagreement. A repeated cloud reading wins. Genuine revisions remain possible.
+
+### Cycle history and diagnostics
+
+During the first three minutes after a finish, two identical Running readings with the same countdown and programme no longer create a second cycle. A changing positive countdown can confirm a same-programme restart. A different programme or a transition through Ready can still be detected promptly. Appliances that supply no timer retain the two-reading check. Active progress stays below 100%. A completed cycle in the Laundry summary shows 100% and `progress_source` of `finished`.
+
+**Update source** shows `pending_confirmation` while a start or finish is being checked. **MQTT status** distinguishes the last arrival, last usable status and last applied countdown. The attributes `countdown_updates`, `delayed_count` and `rejected_count` reset on reload. Delayed packets older than 30 seconds are included in the rejected count. A rejected packet cannot directly change the countdown. A change hint can still prompt a cloud check.
+
+Optional recordings now show the outcome of each status message and its delivery delay in milliseconds when available. Delay uses the appliance timestamp and can reflect clock differences. No changes to existing automations are required.
 
 ## New in beta.6
 
@@ -31,11 +49,12 @@ The **Update source** sensor shows `mqtt`, `polling` or `reconnecting` for each 
 | Situation | What the integration does |
 | --- | --- |
 | Connection established or restored | Read full state before accepting timer changes. |
-| Running with fresh MQTT readings | Apply matching one-minute countdown ticks immediately. Check the cloud every 10 minutes. |
-| Ready or finished, with no pending reminder | Verify every 30 minutes while subscribed. |
-| No usable running updates for 60 seconds on a washer or 150 seconds on a dryer or combination machine | Request a full reading and resume normal adaptive polling for that appliance. |
+| Running with fresh MQTT readings outside a confirmed hold | Apply matching one-minute countdown ticks immediately. Check the cloud every 10 minutes. |
+| Confirmed final processing hold | Verify every two minutes while subscribed, with earlier checks for important changes. |
+| Ready or finished, with no pending confirmation or reminder | Verify every 30 minutes while subscribed. |
+| No usable running updates for 60 seconds on a washer or 150 seconds on a dryer or combination machine | Request a full reading. Use the two-minute interval during a confirmed hold and ordinary adaptive polling otherwise. |
 | MQTT disconnects | Request current state for every affected appliance and resume polling. |
-| Mode, phase, fault, programme, power, door or remote permission changes | Request a cloud reading and a short follow-up. Only verified snapshots can complete a cycle or generate an event. |
+| Mode, phase, fault, programme, power, door or remote permission changes | Request a cloud reading and follow up if needed. Only verified snapshots can complete a cycle or generate an event. |
 | Countdown jumps, increases or reaches zero | Check the cloud before accepting it. A zero timer cannot finish the cycle on its own. |
 | Paused, ending, offline, awaiting start confirmation or an unload reminder | Keep the shorter adaptive intervals. |
 

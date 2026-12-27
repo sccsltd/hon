@@ -76,7 +76,7 @@ class HonBaseCoordinator(DataUpdateCoordinator):
             self._model         = appliance["modelName"]
             self._fw_version    = appliance["fwVersion"]
         except:
-            _LOGGER.warning(f"Invalid appliance data in {appliance}" )
+            _LOGGER.warning("Invalid hOn appliance metadata")
 
 
     @property
@@ -98,6 +98,7 @@ class HonBaseCoordinator(DataUpdateCoordinator):
             "cloud_reads": self._cloud_reads,
             "estimated_polls_saved": saved if self.primary else 0,
             "fallback_reason": self.primary.reason if self.primary else "primary_disabled",
+            "pending_confirmation": self.primary.pending_confirmation if self.primary else None,
         }
 
     @callback
@@ -123,7 +124,10 @@ class HonBaseCoordinator(DataUpdateCoordinator):
             self.reset_hold()
             return
         record = self.cycle_tracker.record(dev) if self.cycle_tracker else {}
-        key = (record.get("cycle_id"), dev.get("prCode"))
+        if record.get("fault"):
+            self.reset_hold()
+            return
+        key = (record.get("cycle_id"), dev.get("prCode"), dev.get("prPhase"))
         now = self.hass.loop.time()
         if key != self._hold_key:
             self.reset_hold()
@@ -179,6 +183,9 @@ class HonBaseCoordinator(DataUpdateCoordinator):
         else:
             finished = (self._type_name in LAUNDRY and str(previous) in ("2", "3", "9")
                         and str(self._device.get("machMode")) == "7")
+        recheck = self.primary.reconcile_countdown(revision, requested_at) if self.primary else None
+        if self._type_name in LAUNDRY:
+            self.observe_countdown(verified=recheck is None)
         if self.adaptive:
             mode = str(self._device.get("machMode"))
             interval = 60
@@ -193,12 +200,21 @@ class HonBaseCoordinator(DataUpdateCoordinator):
             self._baseline_seconds = interval
             if self.primary:
                 interval = self.primary.verified_interval(revision, requested_at, interval)
+                if recheck is not None:
+                    interval = min(interval, recheck)
             self.update_interval = timedelta(seconds=interval)
-        if self._type_name in LAUNDRY:
-            self.observe_countdown(verified=True)
         await self._device.load_statistics(finished=finished)
         await self._device.discover_commands(retry=True)
+        if self.adaptive:
+            self.limit_discovery_delay()
         return self._device.attributes
+
+    @callback
+    def limit_discovery_delay(self):
+        """A long interval for idle state must not postpone recovering controls."""
+        retry = self._device.command_retry_seconds
+        if retry is not None:
+            self.update_interval = min(self.update_interval, timedelta(seconds=retry))
 
     @property
     def device(self):

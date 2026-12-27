@@ -52,6 +52,7 @@ class CycleTracker:
         # Never infer a start across a restart from a stored checkpoint.
         self._last_ready = {}
         self._candidates = {}
+        self._candidate_minutes = {}
         self.reminders = entry.options.get(CONF_REMINDERS, False) is True
 
     async def load(self):
@@ -79,8 +80,21 @@ class CycleTracker:
         changed = program and last.get("code") and program != last["code"]
         if changed or now - last["finished"] > RESTART_CONFIRMATION:
             return True
+        remaining = device.getInt("remainingTimeMM")
         first = self._candidates.setdefault(key, now)
-        return now - first >= 10
+        initial = self._candidate_minutes.setdefault(key, remaining)
+        if now - first < 10:
+            return False
+        # Two copies of the last running snapshot can arrive after Finished.
+        # Wait for progress or a fresh timer on appliances with a countdown.
+        # Mode-only models retain the two-sample confirmation.
+        if remaining is None:
+            return initial is None
+        return remaining > 0 and remaining != initial
+
+    def _clear_candidate(self, key):
+        self._candidates.pop(key, None)
+        self._candidate_minutes.pop(key, None)
 
     async def observe(self, device, *, recovery=False):
         """Only verified snapshots can complete a cycle or raise a reminder."""
@@ -88,10 +102,11 @@ class CycleTracker:
         key = device.mac_address
         if mode == "0" or device.get("attributes.lastConnEvent.category") == "DISCONNECTED":
             self._disconnected.add(key)
-            self._candidates.pop(key, None)
+            self._clear_candidate(key)
             return False
         if mode not in {"1", "2", "3", "4", "5", "6", "7", "9"}:
             self._disconnected.add(key)
+            self._clear_candidate(key)
             return False
         recovery = recovery or key in self._disconnected
         self._disconnected.discard(key)
@@ -123,7 +138,7 @@ class CycleTracker:
                 device.attributes["parameters"]["machMode"] = "7"
                 mode = "7"
             else:
-                self._candidates.pop(key, None)
+                self._clear_candidate(key)
 
             events = []
             finished = False

@@ -135,6 +135,8 @@ async def test_health_counts_and_fallback_reasons():
         assert events.diagnostics(dev.mac_address)["message_count"] == 1
         assert events.diagnostics(dev.mac_address)["last_message_age_seconds"] == 0
         assert source.extra_state_attributes["fallback_reason"] is None
+        # A healthy ten-minute interval requires the cloud to agree with the tick.
+        api.async_get_context.return_value = context(machMode=2, remainingTimeMM=35, prCode=12)
         await coord.async_refresh()
         assert source.extra_state_attributes["cloud_reads"] == 3
         coord._last_read_at -= 600
