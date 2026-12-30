@@ -6,6 +6,10 @@ This fork builds on 0.8.7. Existing entity IDs and numeric mode values are retai
 
 ### MQTT and backup polling
 
+**0.8.8-beta.8** includes the beta.7 transition and hold fixes. With primary MQTT enabled and subscribed, repeated successful offline readings for an inactive washer or dryer now schedule checks after 60, 120 and then 300 seconds. A presence event, changed mode or fresh changing telemetry requests a cloud check through the existing per-appliance rate limit. Telemetry alone cannot start a cycle. Loss of the broker resets the sequence and requests a check. An active cycle, fault, reminder or pending confirmation keeps its earlier safeguards. The maximum delay to detect a missed wake while apparently offline is five minutes plus network time if the cloud is reachable.
+
+To verify, compare the Laundry summary attributes `poll_seconds`, `connection` and `mqtt`. With the appliance off and MQTT connected, look for 60, 120 and 300 seconds over successive reads. When the appliance starts normally, check that the connection becomes online, the start is confirmed once and the active countdown resumes. Keep the existing notification rules. The option **Prefer MQTT with backup polling** can be disabled to restore the ordinary polling policy.
+
 With **Prefer MQTT with backup polling** enabled, a confirmed one-minute washer hold or ten-minute dryer hold uses two-minute cloud checks. This limits requests from a quiet dryer and checks a washer that keeps sending sensor readings after it finishes. A missed finish during a hold can take up to the next check to detect once the cloud reflects the change. Outages can take longer. The ordinary ten-minute running and thirty-minute idle intervals still apply outside holds when the stream is healthy.
 
 - A fresh start or finish signal requests a cloud reading. If the mode still disagrees, hOn checks again around 15, 30, 60 and 120 seconds after the signal. Confirmation stops those checks. Motor and temperature updates cannot clear them. An accepted Home Assistant start also requests verification. The integration never resends a start as part of verification.

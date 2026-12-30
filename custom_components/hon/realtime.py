@@ -328,7 +328,7 @@ class HonRealtime:
                           for key, (_, new) in sample.fields.items() if key in watched)
             if primary:
                 outcome = primary.receive(sample, refresh)
-                refresh = refresh or outcome in {"verify_countdown", "verify_drift"}
+                refresh = refresh or outcome in {"verify_countdown", "verify_drift", "verify_wake"}
             else:
                 outcome = sample.error or ("verify_change" if refresh else "ignored")
         notify = outcome == "countdown" or (outcome == "telemetry" and not was_live)

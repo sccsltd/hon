@@ -9,6 +9,7 @@ from homeassistant.core import callback
 
 ACTIVE_CHECK = 600
 IDLE_CHECK = 1800
+OFFLINE_CHECKS = (60, 120, 300)
 HOLD_CHECK = 120
 CONFIRM_AT = (15, 30, 60, 120)
 FRESH_SECONDS = 30
@@ -86,6 +87,7 @@ class PrimaryUpdates:
         self._closed = False
         self._ever_connected = False
         self._reason = "waiting_for_connection"
+        self._offline_reads = 0
 
     @property
     def pending_confirmation(self):
@@ -142,6 +144,8 @@ class PrimaryUpdates:
     @callback
     def invalidate(self, *, follow_up=False, reason="verifying_change"):
         """Reads already in flight cannot validate a subsequent change."""
+        if reason != "appliance_offline":
+            self._offline_reads = 0
         self._reason = reason
         self.revision += 1
         self.synced = self._idle = False
@@ -223,7 +227,17 @@ class PrimaryUpdates:
             reason = "reminder_pending"
         if reason:
             self.invalidate(reason=reason)
+            # Only slow down confirmed offline laundry with a functioning
+            # MQTT subscription. Keep the normal limits for ongoing work.
+            if (reason == "appliance_offline" and mode in {"0", "1", "7"}
+                    and not delay and not (tracker and (
+                        tracker.confirming(dev) or tracker.record(dev).get("fault")
+                        or tracker.record(dev).get("reminder")))):
+                self._offline_reads = min(len(OFFLINE_CHECKS), self._offline_reads + 1)
+                return OFFLINE_CHECKS[self._offline_reads - 1]
+            self._offline_reads = 0
             return min(fallback, delay) if delay else fallback
+        self._offline_reads = 0
         if self._reason != "stream_silent":
             self._reason = "waiting_for_telemetry"
         self._watermark = max(started, self._watermark or started)
@@ -265,6 +279,11 @@ class PrimaryUpdates:
         if changed:
             self._watermark = stamp
             return "verify_change"
+        if self._offline_reads and any(
+                key in TELEMETRY and _number(new) is not None and old != new
+                for key, (old, new) in fields.items()):
+            self._watermark = stamp
+            return "verify_wake"
         if (not self.connected or not self.synced or not coord.last_update_success
                 or coord.data is False or coord.failed_polls):
             return "unsynced"
